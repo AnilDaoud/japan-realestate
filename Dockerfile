@@ -31,21 +31,3 @@ USER appuser
 
 EXPOSE 8000
 CMD ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]
-
-# -----------------------------------------------------------------------------
-# App target (Streamlit dashboard + ingestion CLI)
-# -----------------------------------------------------------------------------
-FROM base AS app
-
-COPY requirements-app.txt .
-RUN pip install --no-cache-dir -r requirements-app.txt
-
-COPY app.py snapshot_utils.py api_client.py ./
-COPY dashboard/ ./dashboard/
-COPY assets/ ./assets/
-COPY dbutils/ ./dbutils/
-RUN chown -R appuser:appuser /app
-USER appuser
-
-EXPOSE 9001
-CMD ["streamlit", "run", "app.py", "--server.port=9001", "--server.address=0.0.0.0"]

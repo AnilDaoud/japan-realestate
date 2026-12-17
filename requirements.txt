@@ -1,2 +1,1 @@
 -r requirements-api.txt
--r requirements-app.txt
