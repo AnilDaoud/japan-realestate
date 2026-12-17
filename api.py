@@ -25,6 +25,7 @@ from psycopg2.pool import ThreadedConnectionPool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from api_security import add_rate_limit_middleware, logger
+from dashboard_api import create_dashboard_router
 from mcp_server import TOOLS, handle_jsonrpc_message
 from snapshot_utils import (
     CONDO_PROPERTY_TYPE,
@@ -1353,3 +1354,17 @@ def root():
             "health": ["/health"],
         },
     }
+
+
+app.include_router(
+    create_dashboard_router(
+        run_query=run_query,
+        cached=_cached,
+        parse_csv_values=parse_csv_values,
+        get_property_types=get_property_types,
+        get_structures=get_structures,
+        get_floor_plans=get_floor_plans,
+        get_year_range=get_year_range,
+        get_building_year_range=get_building_year_range,
+    )
+)
