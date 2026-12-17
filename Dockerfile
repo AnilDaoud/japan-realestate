@@ -21,6 +21,7 @@ RUN pip install --no-cache-dir -r requirements-api.txt
 COPY api.py api_security.py dashboard_api.py mcp_server.py snapshot_utils.py api-docs.html ./
 COPY web/ ./web/
 COPY assets/ ./assets/
+COPY dbutils/ ./dbutils/
 RUN chown -R appuser:appuser /app
 USER appuser
 

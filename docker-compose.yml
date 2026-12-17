@@ -18,6 +18,7 @@ services:
     environment:
       - DATABASE_URL=postgresql://postgres:postgres@db:5432/mlit_realestate
       - TRUSTED_PROXY_IPS=127.0.0.1,::1,172.16.0.0/12
+      - MLIT_API_KEY=${MLIT_API_KEY}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "--fail", "http://localhost:8000/health"]
@@ -30,6 +31,7 @@ services:
         condition: service_healthy
 
   app:
+    profiles: ["legacy"]
     build:
       context: .
       target: app
