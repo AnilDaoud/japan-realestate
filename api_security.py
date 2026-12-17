@@ -163,6 +163,17 @@ def resolve_client_ip(request: Request, trusted_networks: Iterable[IPNetwork]) -
     return client_host
 
 
+def resolve_route_path(request: Request) -> str:
+    """Return the request path with the ASGI root_path stripped."""
+    root_path = request.scope.get("root_path", "").rstrip("/")
+    raw_path = request.url.path
+    if root_path and raw_path == root_path:
+        return "/"
+    if root_path and raw_path.startswith(root_path + "/"):
+        return raw_path[len(root_path):]
+    return raw_path
+
+
 def add_rate_limit_middleware(app: FastAPI) -> None:
     """Add IP-based rate limiting middleware."""
     trusted_networks = parse_trusted_proxies()

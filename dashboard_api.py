@@ -17,7 +17,7 @@ from typing import Annotated, Any, Callable, Dict, Iterable, List, Literal, Opti
 from fastapi import APIRouter, HTTPException, Query, Response
 
 from api_security import logger
-from db import SCHEMA_ERRORS
+from db import SCHEMA_ERRORS, get_data_version
 from snapshot_utils import CONDO_PROPERTY_TYPE
 
 QualityFilter = Literal["exclude_critical", "include_all", "only_suspicious"]
@@ -88,6 +88,7 @@ _district_cache: "OrderedDict[str, Tuple[float, Any]]" = OrderedDict()
 
 def _district_cached(key: str, loader: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
     """Bounded LRU+TTL cache isolated from api._ttl_cache to avoid cache thrashing."""
+    key = f"{get_data_version()}|{key}"
     now = time.time()
     with _district_cache_lock:
         entry = _district_cache.get(key)

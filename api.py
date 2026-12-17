@@ -20,9 +20,17 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from api_security import add_rate_limit_middleware, logger
+from api_security import add_rate_limit_middleware, logger, resolve_route_path
 from dashboard_api import create_dashboard_router
-from db import SCHEMA_ERRORS, QueryTimeoutError, close_connection, execute_query, get_connection
+from db import (
+    SCHEMA_ERRORS,
+    QueryTimeoutError,
+    close_connection,
+    execute_query,
+    get_connection,
+    get_data_version,
+)
+import http_cache
 from mcp_server import TOOLS, handle_jsonrpc_message
 from snapshot_utils import (
     CONDO_PROPERTY_TYPE,
@@ -62,6 +70,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# The HTTP response cache must be the INNERMOST middleware (registered first, since
+# Starlette builds the stack in reverse registration order). Rate limiting has to run
+# outside it so cache hits still count against the limit, and CORS must run outside it
+# so Access-Control-Allow-Origin / Vary are never baked into stored entries.
+http_cache.install(app)
+
 allowed_origins = os.getenv("CORS_ORIGINS", "*").split(",")
 app.add_middleware(
     CORSMiddleware,
@@ -96,7 +110,56 @@ async def cache_control_middleware(request: Request, call_next):
             route_path not in {"/health", "/docs", "/redoc", "/openapi.json"}
             and "cache-control" not in response.headers
         ):
-            response.headers["Cache-Control"] = "public, max-age=3600"
+            response.headers["Cache-Control"] = "public, max-age=0, must-revalidate"
+    return response
+
+
+# Content-Security-Policy profiles, selected per route path.
+CSP_WEB = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self'; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'self'"
+)
+CSP_DOCS = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; "
+    "img-src 'self' data: https://fastapi.tiangolo.com https://cdn.redoc.ly; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "worker-src blob:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'self'"
+)
+CSP_API = "default-src 'none'; frame-ancestors 'none'"
+
+
+def _csp_for(route_path: str) -> str:
+    if route_path == "/docs" or route_path.startswith("/docs/"):
+        return CSP_DOCS
+    if route_path == "/redoc" or route_path.startswith("/redoc/"):
+        return CSP_DOCS
+    if route_path == "/v2" or route_path.startswith("/v2/"):
+        return CSP_WEB
+    return CSP_API
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    route_path = resolve_route_path(request)
+    response = await call_next(request)
+    headers = response.headers
+    headers.setdefault("X-Content-Type-Options", "nosniff")
+    headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    headers.setdefault("Content-Security-Policy", _csp_for(route_path))
     return response
 
 
@@ -114,6 +177,7 @@ _ttl_cache: Dict[str, tuple[float, Any]] = {}
 
 
 def _cached(key: str, loader: Callable[[], Any], ttl: int = REFERENCE_CACHE_TTL) -> Any:
+    key = f"{get_data_version()}|{key}"
     now = time.time()
     with _cache_lock:
         entry = _ttl_cache.get(key)
@@ -137,6 +201,7 @@ def clear_api_cache() -> None:
     """Clear in-process TTL cache (useful in tests)."""
     with _cache_lock:
         _ttl_cache.clear()
+    http_cache.clear()
 
 
 # =============================================================================

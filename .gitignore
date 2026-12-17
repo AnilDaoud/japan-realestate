@@ -23,8 +23,6 @@ data/
 # DB dumps
 *.sql
 *.sql.gz
-!dbutils/schema_optimized.sql
-!dbutils/migrate_optimize.sql
 
 # Python cache
 __pycache__/

@@ -142,6 +142,7 @@ def _fake_run_query(query, params=()):
 @pytest.fixture()
 def client(monkeypatch):
     monkeypatch.setattr(api, "run_query", _fake_run_query)
+    api.clear_api_cache()
     return TestClient(api.app)
 
 

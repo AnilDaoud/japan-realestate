@@ -4,4 +4,8 @@ httpx>=0.27.0,<1.0.0
 pydantic>=2.7.0,<3.0.0
 requests>=2.31.0,<3.0.0
 duckdb>=1.2.0,<2.0.0
+# Required at runtime by DuckDB's Python conversion layer for timezone-aware
+# (TIMESTAMPTZ) values (e.g. /transactions, fx_rates); not imported directly by
+# this project. Verified: removing it makes TIMESTAMPTZ reads raise
+# InvalidInputException "Required module 'pytz' failed to import".
 pytz>=2024.1

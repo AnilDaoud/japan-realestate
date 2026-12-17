@@ -74,6 +74,19 @@ def close_connection() -> None:
                 _root_conn = None
 
 
+def get_data_version() -> str:
+    """Return a cheap fingerprint of the DuckDB file (mtime_ns:size).
+
+    Returns ``"missing"`` when the file cannot be stat'ed so tests and
+    deployments without a database never raise.
+    """
+    try:
+        st = os.stat(DUCKDB_PATH)
+    except OSError:
+        return "missing"
+    return f"{st.st_mtime_ns}:{st.st_size}"
+
+
 def execute_query(
     query: str,
     params: Sequence[Any] = (),

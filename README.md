@@ -458,8 +458,6 @@ Direct `dbutils/ingest_data.py` CLI flags (for local runs when the API is stoppe
 - `--refresh-views` — Rebuild `mv_*` summary tables and checkpoint (no `MLIT_API_KEY` required)
 - `--db-path PATH` — Target DuckDB file path (defaults to `DUCKDB_PATH`)
 
-To migrate an existing legacy PostgreSQL database into DuckDB, see `dbutils/export_pg_to_duckdb.py`.
-
 ### Automated Monthly Updates
 
 MLIT publishes new transaction data quarterly (late April, July, October, January) and occasionally revises historical records. Schedule `./dbutils/run_monthly_ingest.sh` via cron (note `\%` escaping in crontab):
