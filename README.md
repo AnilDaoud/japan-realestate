@@ -1,90 +1,116 @@
 # Japan Real Estate Analytics
 
-A Streamlit dashboard + FastAPI backend for exploring Japanese real estate transaction data from the MLIT (Ministry of Land, Infrastructure, Transport and Tourism) Real Estate Information Library. Designed for interactive analysis, programmatic access, and integration with AI agents.
+A Vanilla JS + ECharts dashboard, FastAPI REST API, and Streamable HTTP MCP server for exploring Japanese real estate transaction data from the MLIT (Ministry of Land, Infrastructure, Transport and Tourism) Real Estate Information Library, backed by an embedded DuckDB database.
 
-![Python](https://img.shields.io/badge/python-3.8+-blue.svg)
-![Streamlit](https://img.shields.io/badge/streamlit-1.0+-red.svg)
-![FastAPI](https://img.shields.io/badge/fastapi-0.104+-green.svg)
+![Python](https://img.shields.io/badge/python-3.11+-blue.svg)
+![FastAPI](https://img.shields.io/badge/fastapi-0.115+-green.svg)
+![DuckDB](https://img.shields.io/badge/duckdb-1.2+-yellow.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 
 ## Features
 
-- **5.8M+ transactions** from all 47 prefectures dating back to 2005
-- **Interactive charts**: Time series, histograms, scatter plots with regression
-- **Price comparisons**: By ward/city with bar charts and treemaps
-- **Area Snapshot**: One-stop percentile comparison (p25/p50/p75/p90) of up to 3 municipalities — segments, condo size bands, and top districts
-- **Age cohort analysis**: Track how prices evolve for buildings of different ages
-- **Property valuation**: Estimate values, check listings, track depreciation
-- **Multi-currency support**: JPY, USD, EUR, GBP with historical FX rates
-- **Flexible units**: Price per m² or per tsubo
-- **REST API**: FastAPI backend for programmatic access to all data
-- **AI Agent Ready**: MCP integration for Claude, GPT, and other agents to query real estate data
-- **Python Client**: Simple library for accessing the API from Python scripts
+- **5.8M+ transactions** across all 47 prefectures (2005–present) stored in a single read-only embedded DuckDB file (`data/mlit.duckdb`) with precomputed `mv_*` summary tables
+- **9-tab Vanilla JS + Apache ECharts dashboard**:
+  - Time series, histograms, and scatter plots with regression
+  - Choropleth maps (Japan prefectures, Tokyo municipalities, Tokyo 23 Wards)
+  - **Area Comparison**: Bar charts, treemaps, and trailing-4-quarter (TTM) YoY comparisons
+  - **Area Snapshot**: Side-by-side p25/p50/p75/p90 comparison of 1–3 municipalities by segment, condo size band, and top districts
+  - **Cohorts**: Analyze prices by building age, property size, or total price
+  - **District**: Ward/city neighborhood rankings and price trends
+  - **Valuation**: Comparable-based estimates (p25/p50/p75), listing evaluation, and depreciation curves
+  - **Insights**: 15 curated macro and micro market analyses
+  - **API & MCP / Data Audit**: Live REST/Python/MCP query builder with CSV export, plus DB statistics and data-quality inspection
+- **Multi-currency & flexible units**: JPY, USD, EUR, GBP with historical quarterly FX rates, price per m² or per tsubo, data-quality filtering, and shareable URL state
+- **Public REST API**: FastAPI backend with no authentication required and IP-based rate limiting
+- **MCP Integration**: Standards-compliant Streamable HTTP JSON-RPC 2.0 endpoint (`POST /mcp`) exposing 13 tools for AI agents, plus REST shortcuts
+- **Python Client**: Lightweight wrapper (`api_client.py`) for querying the API from scripts
 
 ---
 
 ## Quick Start
 
-### Simplest: Docker
+### Docker (Single Service)
 
 ```bash
-docker compose up -d
+docker compose up -d --build
 ```
 
-That's it. Wait ~10 seconds for the database to initialize, then open:
-- **Dashboard (UI):** http://localhost:9001
-- **API Docs:** http://localhost:8000/docs
+This builds and starts a single container (`japan-realestate-api`) bound to `127.0.0.1:8000:8000` with `./data:/app/data` mounted for `mlit.duckdb`.
+
+> **URL note:** `docker-compose.yml` passes `--root-path /japan-realestate/api` for reverse-proxy deployment. When hitting the container directly on localhost, open the dashboard at **`http://localhost:8000/v2/`** (with the trailing slash, since `/v2` redirects using `root_path`), OpenAPI JSON at `http://localhost:8000/openapi.json`, and MCP at `POST http://localhost:8000/mcp`. Swagger UI (`/docs`) and ReDoc (`/redoc`) fetch `/japan-realestate/api/openapi.json` when `--root-path` is set, so use them through your reverse proxy or remove `--root-path` in `docker-compose.yml` for direct localhost access.
 
 > **After changing any code, always rebuild:** `docker compose up -d --build`.
-> The Python source is baked into the image at build time, so `docker compose restart`
-> (or `up -d` without `--build`) keeps running the **old** code. See "Useful Commands".
+> Python modules and `web/` assets are baked into the image at build time, so `docker compose restart` keeps running the **old** code.
 
-| Service | Port | Purpose |
-|---------|------|---------|
-| Streamlit Dashboard | **9001** | Interactive charts & exploration UI |
-| FastAPI Backend | **8000** | REST API for programmatic access |
-| PostgreSQL | 5432 | Database (internal only) |
+| Service | Container | Port | Purpose |
+|---------|-----------|------|---------|
+| `api` | `japan-realestate-api` | `127.0.0.1:8000` | Serves the Dashboard (`/v2/`), Dashboard JSON API (`/dashboard/*`), Public REST API, and MCP (`/mcp`) |
 
 ### Local Development (without Docker)
 
 ```bash
-# Install dependencies
+# Install dependencies (requirements.txt includes requirements-api.txt)
 pip install -r requirements.txt
 
-# Terminal 1: Start database (Docker only)
-docker compose up -d db
+# Point to your DuckDB database file
+export DUCKDB_PATH="./data/mlit.duckdb"
 
-# Terminal 2: Start API
-export DATABASE_URL="postgresql://postgres:postgres@localhost/mlit_realestate"
+# Start API + Dashboard
 uvicorn api:app --reload --port 8000
-
-# Terminal 3: Start Dashboard
-streamlit run app.py --server.port=9001
 ```
 
 Then open:
-- **Dashboard:** http://localhost:9001
+- **Dashboard:** http://localhost:8000/v2/
 - **API Docs:** http://localhost:8000/docs
+
+### Environment Variables
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `DUCKDB_PATH` | `/app/data/mlit.duckdb` | Path to the DuckDB database file |
+| `DUCKDB_MEMORY_LIMIT` | `512MB` | DuckDB memory limit for API queries |
+| `DUCKDB_THREADS` | `2` | DuckDB worker threads for API queries |
+| `DB_STATEMENT_TIMEOUT_MS` | `15000` | Per-query timeout in milliseconds (returns HTTP 504 on timeout) |
+| `MLIT_API_KEY` | — | MLIT API subscription key (required for data ingestion) |
+| `TRUSTED_PROXY_IPS` | `""` (`127.0.0.1,::1,172.16.0.0/12` in Compose) | Comma-separated trusted proxy IPs or CIDRs for `X-Forwarded-For` resolution |
+| `CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
+
+---
+
+## Dashboard Tabs & Filters
+
+### Tabs
+
+| Tab | Description |
+|-----|-------------|
+| **Charts** | Time series, distribution histogram, and scatter plots with regression |
+| **Area Comparison** | Price comparisons by prefecture, ward/city, and Tokyo 23 Wards with choropleth maps, bar charts, treemaps, and TTM YoY metrics |
+| **Area Snapshot** | Side-by-side percentile snapshot (p25/p50/p75/p90) of 1–3 municipalities with segment, condo size-band, and top-district breakdowns |
+| **Cohorts** | Price trends segmented by building age, property size, or total price brackets |
+| **District** | Neighborhood price rankings and trends within the selected area |
+| **Valuation** | Comparable-based market value estimator (p25/p50/p75), listing price evaluation, and age depreciation curves |
+| **Insights** | 15 curated macro and micro market research analyses across Japan |
+| **API & MCP** | Live query builder (`curl`, Python `APIClient`, MCP JSON-RPC 2.0) synced to sidebar filters, plus sample transactions and CSV export |
+| **Data Audit** | Database statistics, ingestion metadata, and sentinel/outlier record inspector |
+
+### Sidebar Filters & Controls
+
+- **Location**: Prefecture, ward/city (municipality), district
+- **Property**: Type, structure (RC, SRC, W, etc.), floor plan (LDK layouts)
+- **Size & Price**: Area range (m²), total price range, unit price range (per m²)
+- **Date**: Transaction year range, building year range
+- **Data Quality**: `exclude_critical` (default), `include_all`, or `only_suspicious`
+- **Display & Sharing**: Currency (`JPY`, `USD`, `EUR`, `GBP`), unit (`m²` or `Tsubo`), and **Share View** URLs preserving tab, filters, and display settings
 
 ---
 
 ## Using the API (Port 8000)
 
-The **FastAPI backend (port 8000)** provides a public REST API. **No authentication required!** Rate limiting is IP-based.
-
-### Rate Limits
-
-- **100 requests per minute per IP** (1.67 requests/second) — hard application-level limit with no burst
-- **Burst up to 200 requests**: Only available when deploying behind the optional nginx reverse-proxy configuration (see "nginx Configuration for Production" below)
-- **Returns HTTP 429** when limit exceeded
-- Rate limit headers included in all responses:
-  - `X-RateLimit-Limit`: 100
-  - `X-RateLimit-Remaining`: requests left in current minute
-  - `X-RateLimit-Reset`: Unix timestamp when limit resets
+The **FastAPI backend (port 8000)** provides a public REST API. **No authentication required.**
 
 ### 1. Interactive Docs
 
-Open http://localhost:8000/docs in your browser. Try queries directly in the Swagger UI.
+Open http://localhost:8000/docs (Swagger UI) or http://localhost:8000/redoc in your browser.
 
 ### 2. Python Client
 
@@ -96,26 +122,41 @@ client = APIClient("http://localhost:8000")
 # Get prefectures
 prefectures = client.get_prefectures()
 
-# Get Tokyo apartment prices (top districts)
+# Get Tokyo condominium prices by district (top 20)
 prices = client.get_price_by_district(
     prefecture_code="13",
     property_types="Pre-owned Condominiums, etc.",
-    limit=20
+    limit=20,
 )
 
-# Search transactions
+# Search transactions in Minato Ward (13103)
 transactions = client.get_transactions(
     prefecture_code="13",
+    municipality_codes="13103",
     property_types="Pre-owned Condominiums, etc.",
     year_min=2024,
     price_max=50000000,
-    limit=100
+    limit=100,
 )
 
 # Get price trends
 trends = client.get_price_trends(
     prefecture_code="13",
-    frequency="Yearly"
+    frequency="Yearly",
+)
+
+# Compare Minato (13103) and Shibuya (13113) in one call
+snapshot = client.get_area_snapshot(
+    municipality_codes="13103,13113",
+    year_min=2023,
+)
+
+# Estimate market value for a 65 m² condo in Minato Ward built in 2015
+valuation = client.get_valuation(
+    municipality_code="13103",
+    area_m2=65,
+    building_year=2015,
+    listing_price=95000000,
 )
 ```
 
@@ -125,170 +166,34 @@ trends = client.get_price_trends(
 # Health check
 curl http://localhost:8000/health
 
+# Database summary
+curl http://localhost:8000/stats/summary
+
 # List prefectures
 curl http://localhost:8000/prefectures
 
 # Get Tokyo stats
 curl "http://localhost:8000/median-price?prefecture_code=13"
 
-# Search for houses under ¥50M (2024)
+# Search Kyoto houses under ¥50M (2024+)
 curl --get "http://localhost:8000/transactions" \
   --data-urlencode "prefecture_code=26" \
   --data-urlencode "property_types=Pre-owned House" \
   --data-urlencode "year_min=2024" \
   --data-urlencode "price_max=50000000"
 
-# Get price trends (yearly)
+# Get yearly price trends for Tokyo
 curl "http://localhost:8000/price-trends?prefecture_code=13&frequency=Yearly"
-```
 
-### Check Rate Limit Status
+# One-stop Area Snapshot for Minato (13103) and Shibuya (13113)
+curl "http://localhost:8000/area-snapshot?municipality_codes=13103,13113&year_min=2023"
 
-Response headers show your rate limit status:
-
-```bash
-curl -i http://localhost:8000/prefectures
-
-# Look for:
-# X-RateLimit-Limit: 100
-# X-RateLimit-Remaining: 99
-# X-RateLimit-Reset: 1695206460
-```
-
----
-
-## Dashboard Tabs
-
-| Tab | Description |
-|-----|-------------|
-| **Charts** | Time series, histogram, and scatter plots of price trends |
-| **Area Comparison** | Price comparison by ward/city with bar charts, treemaps, and tables |
-| **Area Snapshot** | Side-by-side percentile snapshot (p25/p50/p75/p90) of 1-3 municipalities with segment and condo size-band breakdowns plus top districts |
-| **District** | Price trends and YoY changes by district within selected area |
-| **Cohorts** | Analyze prices by building age, property size, or total price |
-| **Valuation** | Estimate property values, check listings, track depreciation |
-
-## Filters
-
-- **Location**: Prefecture, ward/city, district
-- **Property**: Type, structure (RC, wood, etc.), floor plan (LDK layouts)
-- **Size**: Area range (m²)
-- **Price**: Total price, price per m²
-- **Date**: Transaction year, year built
-
----
-
-## Data Management
-
-### Import Data
-
-On first run, the database is empty. Import your data backup:
-
-```bash
-docker exec -i japan-realestate-db psql -U postgres -d mlit_realestate < backup.sql
-```
-
-Or ingest fresh data from the MLIT API:
-
-```bash
-docker exec -it japan-realestate-app python dbutils/ingest_data.py --full
-```
-
-### Getting an MLIT API Key
-
-Apply for a free MLIT API key at: https://www.reinfolib.mlit.go.jp/api/request/
-
-You'll receive the key via email in 2-3 days.
-
-### Updating Data
-
-MLIT publishes new transaction data quarterly (late April, July, October, January) and occasionally updates historical data. To fetch updates:
-
-```bash
-docker exec japan-realestate-app python dbutils/ingest_data.py --full
-```
-
-### Automated Monthly Updates
-
-Set up a cron job for automatic monthly re-ingestion:
-
-```bash
-mkdir -p ~/japan-realestate/logs
-crontab -e
-```
-
-Add this line (runs 1st of month at 3am). Note: `\%` escaping is required in crontab:
-
-```
-0 3 1 * * docker exec japan-realestate-app python dbutils/ingest_data.py --full > ~/japan-realestate/logs/ingest-$(date +\%Y\%m\%d).log 2>&1
-```
-
-To run manually from terminal (no escaping needed):
-
-```bash
-docker exec japan-realestate-app python dbutils/ingest_data.py --full > ~/japan-realestate/logs/ingest-$(date +%Y%m%d).log 2>&1
-```
-
-Check what was added after each run:
-
-```sql
-SELECT transaction_year, COUNT(*) as new_records
-FROM transactions
-WHERE created_at > NOW() - INTERVAL '1 day'
-GROUP BY transaction_year ORDER BY 1;
-```
-
-### Useful Commands
-
-```bash
-# View all logs
-docker compose logs -f
-
-# View API logs only
-docker compose logs -f api
-
-# View Streamlit app logs only
-docker compose logs -f app
-
-# Rebuild and restart after ANY code change (app.py, api.py, api_security.py, etc.)
-# Code is baked into the image, so a plain `docker compose restart` will NOT pick up edits.
-docker compose up -d --build
-
-# Restart only the app/API containers (no rebuild) — use only when nothing changed
-docker compose restart app api
-
-# Stop everything
-docker compose down
-
-# Stop and remove data volume
-docker compose down -v
-```
-
-### Monitoring API Usage
-
-**View API requests in real-time:**
-```bash
-docker compose logs -f api
-```
-
-**Check API logs for errors:**
-```bash
-docker compose logs api | grep -i error
-```
-
-**View usage patterns (for public deployment):**
-```bash
-# Count total API requests (from nginx logs)
-grep "japan-realestate/api\|japan-realestate/mcp" /var/log/nginx/access.log | wc -l
-
-# Top endpoints by requests
-grep "japan-realestate/api\|japan-realestate/mcp" /var/log/nginx/access.log | awk '{print $7}' | sort | uniq -c | sort -rn
-
-# Top clients by requests
-grep "japan-realestate/api\|japan-realestate/mcp" /var/log/nginx/access.log | awk '{print $1}' | sort | uniq -c | sort -rn
-
-# Most used MCP tools
-grep "japan-realestate/mcp/call" /var/log/nginx/access.log | grep -o "call/[a-z_]*" | sort | uniq -c | sort -rn
+# Property valuation estimate
+curl --get "http://localhost:8000/valuation" \
+  --data-urlencode "municipality_code=13103" \
+  --data-urlencode "area_m2=65" \
+  --data-urlencode "building_year=2015" \
+  --data-urlencode "listing_price=95000000"
 ```
 
 ---
@@ -297,31 +202,46 @@ grep "japan-realestate/mcp/call" /var/log/nginx/access.log | grep -o "call/[a-z_
 
 ### REST Endpoints
 
-- **`GET /`** — API info and endpoints
-- **`GET /health`** — Health check
-- **`GET /prefectures`** — All prefectures
-- **`GET /municipalities?prefecture_code=13`** — Cities/wards
-- **`GET /districts?municipality_codes=13101,13102`** — Neighborhoods
-- **`GET /transactions?...`** — Query transactions (paginated)
-- **`GET /price-trends?...`** — Historical trends (volume, prices)
-- **`GET /median-price?...`** — Latest statistics
-- **`GET /price-by-district?...`** — Prices by neighborhood
-- **`GET /area-snapshot?municipality_codes=...`** — One-stop percentile snapshot for 1-3 municipalities
-- **`GET /stats`** — Records by year/quarter
-- **`GET /stats/summary`** — Overall statistics
+**Root & Health**
+- **`GET /`** — API metadata and endpoint index
+- **`GET /health`** — Health check (verifies DuckDB connectivity)
 
-All endpoints have full documentation at http://localhost:8000/docs
+**Reference Data**
+- **`GET /prefectures`** — All 47 prefectures
+- **`GET /municipalities?prefecture_code=13`** — Cities/wards for a prefecture
+- **`GET /districts?municipality_codes=13103,13113`** — Districts/chome for comma-separated municipality codes
+- **`GET /property-types`** — Accepted `property_types` labels
+- **`GET /structures`** — Accepted `structures` labels
+- **`GET /floor-plans`** — Accepted `floor_plans` labels
+- **`GET /year-range`** — Earliest and latest transaction years
+- **`GET /building-year-range`** — Earliest and latest building construction years
+
+**Statistics & Analysis**
+- **`GET /stats`** — Transaction counts by year and quarter
+- **`GET /stats/summary`** — Overall database statistics
+- **`GET /transactions?...`** — Query transactions (paginated via `limit`/`offset`)
+- **`GET /price-trends?...`** — Historical trends (volume, median price, unit price)
+- **`GET /median-price?...`** — Median/average statistics for filtered transactions
+- **`GET /price-by-district?...`** — Median prices ranked by district
+- **`GET /area-snapshot?municipality_codes=...`** — Percentile snapshot (p25/p50/p75/p90) for 1–3 municipalities
+- **`GET /valuation?municipality_code=...&area_m2=...`** — Comparable-based property valuation & optional listing check
+
+**MCP & Dashboard**
+- **`POST /mcp`** — Standards-compliant Streamable HTTP MCP JSON-RPC 2.0 endpoint
+- **`GET /mcp/tools`** — List available MCP tools (REST shortcut)
+- **`POST /mcp/call/{tool_name}`** — Execute an MCP tool (REST shortcut)
+- **`/v2/`** & **`/dashboard/*`** — Vanilla JS dashboard SPA and dedicated dashboard JSON endpoints
 
 ### Query Parameters
 
-The four analysis endpoints (`/transactions`, `/price-trends`, `/median-price`, `/price-by-district`) share one filter contract:
+The analysis endpoints (`/transactions`, `/price-trends`, `/median-price`, `/price-by-district`, and `/area-snapshot`) share a common filter contract:
 
-- `prefecture_code` — Prefecture code ("13" for Tokyo, "26" for Kyoto, etc.)
-- `municipality_codes` — Comma-separated codes
+- `prefecture_code` — Prefecture code (`"13"` for Tokyo, `"26"` for Kyoto, etc.)
+- `municipality_codes` — Comma-separated codes (required on `/area-snapshot`, 1–3 codes)
 - `districts` — Comma-separated district names
-- `property_types` — Types. Must use exact labels returned by `/property-types` (e.g., `Pre-owned Condominiums, etc.`)
-- `structures` — Building structures. Must use exact labels returned by `/structures` (e.g., `RC`, `SRC`)
-- `floor_plans` — Floor plans. Must use exact labels returned by `/floor-plans` (e.g., `1LDK`, `2DK`)
+- `property_types` — Exact labels from `/property-types` (e.g., `Pre-owned Condominiums, etc.`)
+- `structures` — Exact labels from `/structures` (e.g., `RC`, `SRC`)
+- `floor_plans` — Exact labels from `/floor-plans` (e.g., `1LDK`, `2DK`)
 - `year_min`, `year_max` — Transaction year range
 - `price_min`, `price_max` — Total price range in JPY
 - `area_min`, `area_max` — Area range in m²
@@ -330,13 +250,14 @@ The four analysis endpoints (`/transactions`, `/price-trends`, `/median-price`, 
 
 Endpoint-specific parameters:
 
-- `limit`, `offset` — Pagination, `/transactions` only (`limit` default 1000, max 10000)
-- `frequency` — `Quarterly` or `Yearly`, `/price-trends` only
-- `limit` — `/price-by-district` only (default 50, max 500)
+- `limit`, `offset` — `/transactions` pagination (`limit` default 1000, max 10000; `offset` default 0)
+- `frequency` — `/price-trends` aggregation: `Quarterly` (default) or `Yearly`
+- `limit` — `/price-by-district` cap (default 50, max 500)
+- `district_limit` — `/area-snapshot` top districts cap (default 10, max 50)
 
 ### Response Format
 
-All endpoints return JSON. Transaction queries return paginated results:
+Transaction queries return paginated JSON:
 
 ```json
 {
@@ -357,64 +278,36 @@ All endpoints return JSON. Transaction queries return paginated results:
       "floor_plan": "2LDK",
       "unit_price": 896551,
       "transaction_year": 2024,
-      "transaction_quarter": 2,
-      "...": "other fields"
+      "transaction_quarter": 2
     }
   ]
 }
 ```
 
-### Query Examples
+### More Query Examples
 
-Categorical filters (`property_types`, `structures`, `floor_plans`, `districts`) require exact labels. Fetch the accepted values from the reference endpoints `/property-types`, `/structures`, `/floor-plans`, and `/districts`, then pass them as-is. Use `curl --get --data-urlencode` so values containing spaces or commas are sent correctly.
-
-**1. Tokyo Shibuya condominiums**
+Categorical filters (`property_types`, `structures`, `floor_plans`, `districts`) require exact labels from `/property-types`, `/structures`, `/floor-plans`, and `/districts`. Use `curl --get --data-urlencode` so values with spaces or commas are encoded properly:
 
 ```bash
+# 1. Shibuya (13113) condominiums by district
 curl --get "http://localhost:8000/price-by-district" \
   --data-urlencode "prefecture_code=13" \
-  --data-urlencode "municipality_codes=13104" \
+  --data-urlencode "municipality_codes=13113" \
   --data-urlencode "property_types=Pre-owned Condominiums, etc." \
   --data-urlencode "limit=20"
-```
 
-**2. Price trends for Tokyo (yearly)**
+# 2. Recent transactions in Shibuya (¥60M–¥100M range)
+curl "http://localhost:8000/transactions?municipality_codes=13113&price_min=60000000&price_max=100000000&year_min=2024&limit=100"
 
-```bash
-curl "http://localhost:8000/price-trends?prefecture_code=13&frequency=Yearly"
-```
-
-**3. Houses in Kyoto under ¥50M (2023-2024)**
-
-```bash
-curl --get "http://localhost:8000/transactions" \
-  --data-urlencode "prefecture_code=26" \
-  --data-urlencode "property_types=Pre-owned House" \
-  --data-urlencode "year_min=2023" \
-  --data-urlencode "year_max=2024" \
-  --data-urlencode "price_max=50000000"
-```
-
-**4. Recent transactions in Shibuya (¥60M-¥100M range)**
-
-```bash
-curl "http://localhost:8000/transactions?municipality_codes=13104&price_min=60000000&price_max=100000000&year_min=2024&limit=100"
-```
-
-**5. RC buildings with a 2LDK floor plan built after 2000**
-
-```bash
+# 3. RC buildings with a 2LDK floor plan built after 2000
 curl --get "http://localhost:8000/transactions" \
   --data-urlencode "prefecture_code=13" \
   --data-urlencode "structures=RC" \
   --data-urlencode "floor_plans=2LDK" \
   --data-urlencode "building_year_min=2000" \
   --data-urlencode "limit=5"
-```
 
-**6. Transactions in a price-per-m² band**
-
-```bash
+# 4. Transactions in a price-per-m² band
 curl --get "http://localhost:8000/transactions" \
   --data-urlencode "prefecture_code=13" \
   --data-urlencode "unit_price_min=500000" \
@@ -422,39 +315,49 @@ curl --get "http://localhost:8000/transactions" \
   --data-urlencode "limit=5"
 ```
 
-### Pagination
+### Performance & Caching Notes
 
-`/transactions` supports full `limit`/`offset` pagination:
-
-- `limit` — Items per page (default 1000, max 10000)
-- `offset` — Items to skip (default 0)
-
-Example: `/transactions?limit=500&offset=500` returns items 501-1000.
-
-Other endpoints only accept a `limit` (no `offset`): `/price-by-district` caps results at `limit` (default 50, max 500), while `/price-trends` and `/median-price` return their full result set.
-
-### Performance Notes
-
-- Endpoints are not cached server-side, and the Python client does not cache either — add your own caching if calling repeatedly
-- Large result sets (>5000 records) may take several seconds
-- For aggregated data (price trends, statistics), filtering is more efficient than fetching all transactions
-- Use `limit` and `offset` for pagination of large result sets
+- Reference data and statistics endpoints are cached server-side in an in-process TTL cache (1 hour by default, max 512 entries; `/dashboard/audit/summary` uses a 5-minute TTL) and backed by precomputed DuckDB `mv_*` summary tables.
+- Most successful `GET`/`HEAD` API responses include `Cache-Control: public, max-age=3600` (exceptions: `/health`, `/docs`, `/redoc`, and `/openapi.json` set no `Cache-Control`; `/dashboard/audit/summary` and `/dashboard/audit/suspicious` use `max-age=300`; static assets under `/v2/vendor/` and `/v2/assets/` use `max-age=86400`; and the `/v2/` app shell uses `no-cache`).
+- Queries are guarded by `DB_STATEMENT_TIMEOUT_MS` (default 15,000 ms, returning HTTP 504 on timeout).
+- `APIClient` does not cache responses client-side.
 
 ---
 
 ## MCP (Model Context Protocol) Integration
 
-The API includes HTTP MCP tool-discovery and tool-call endpoints for AI agents. These expose the same tools over HTTP; they do not start a standalone MCP stdio/HTTP transport server.
+The API exposes a standards-compliant **Streamable HTTP JSON-RPC 2.0** MCP endpoint at `POST /mcp` (protocol version `2025-03-26`, supporting `initialize`, `ping`, `tools/list`, `tools/call`, notifications returning HTTP `202`, and JSON-RPC batching), as well as legacy REST shortcuts (`GET /mcp/tools`, `POST /mcp/call/{tool_name}`).
 
-### Using MCP Endpoints
+### Using Streamable HTTP JSON-RPC 2.0
 
-**1. Get available tools**
 ```bash
-curl http://localhost:8000/mcp/tools
+# 1. List available tools
+curl -X POST http://localhost:8000/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+
+# 2. Call a tool
+curl -X POST http://localhost:8000/mcp \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/call",
+    "params": {
+      "name": "get_area_snapshot",
+      "arguments": {
+        "municipality_codes": "13103,13113",
+        "year_min": 2023
+      }
+    }
+  }'
 ```
 
-**2. Call a tool**
+### Legacy REST Shortcuts
+
 ```bash
+curl http://localhost:8000/mcp/tools
+
 curl -X POST http://localhost:8000/mcp/call/search_transactions \
   -H "Content-Type: application/json" \
   -d '{
@@ -465,286 +368,151 @@ curl -X POST http://localhost:8000/mcp/call/search_transactions \
   }'
 ```
 
-### Available MCP Tools
+### Available MCP Tools (13)
 
-1. **search_transactions** — Search Japanese real estate transactions with flexible filtering
-2. **get_price_trends** — Get historical price trends (time series) for a location
-3. **get_district_prices** — Get median prices by district, ranked highest to lowest
-4. **get_median_price** — Get overall median and average prices for a location
-5. **list_prefectures** — Get all Japanese prefectures
-6. **list_municipalities** — Get cities/wards for a prefecture
-7. **list_property_types** — Get all available property types
-8. **get_statistics** — Get overall database statistics
+1. **`search_transactions`** — Search Japanese real estate transactions with flexible filters
+2. **`get_price_trends`** — Get historical price trends (time series) for a location
+3. **`get_district_prices`** — Get median prices by district, ranked highest to lowest
+4. **`get_median_price`** — Get overall median and average prices for a location
+5. **`get_area_snapshot`** — One-stop p25/p50/p75/p90 snapshot for 1–3 municipalities (segments, condo size bands, top districts)
+6. **`estimate_property_value`** — Estimate market value (p25/p50/p75) from comparable sales and optionally evaluate a listing price
+7. **`list_prefectures`** — List all Japanese prefectures with codes
+8. **`list_municipalities`** — List cities/wards for a prefecture
+9. **`list_districts`** — List districts/chome for comma-separated municipality codes
+10. **`list_property_types`** — List all available property type labels
+11. **`list_structures`** — List all building structure labels
+12. **`list_floor_plans`** — List all floor plan labels
+13. **`get_statistics`** — Get overall database statistics (total records, date range, prefectures covered)
 
-### Tool Examples
-
-#### Find affordable condominiums in Tokyo
-
-```
-Tool: search_transactions
-Inputs:
-  prefecture_code: "13"
-  property_types: "Pre-owned Condominiums, etc."
-  price_min: 30000000
-  price_max: 50000000
-  limit: 50
-```
-
-#### Analyze Kyoto district prices
-
-```
-Tool: get_district_prices
-Inputs:
-  prefecture_code: "26"
-  property_types: "Pre-owned House"
-  limit: 20
-```
-
-#### Track Tokyo condo price trends
-
-```
-Tool: get_price_trends
-Inputs:
-  prefecture_code: "13"
-  property_types: "Pre-owned Condominiums, etc."
-  frequency: "Yearly"
-```
-
-#### Compare prices in Shibuya vs Shinjuku
-
-```
-Tool: search_transactions
-Inputs:
-  districts: "Shibuya,Shinjuku"
-  property_types: "Pre-owned Condominiums, etc."
-  year_min: 2023
-  limit: 100
-```
-
-### Integration with Claude API
+### Python MCP & API Example
 
 ```python
-from anthropic import Anthropic
-
-client = Anthropic()
-
-tools = [
-    {
-        "name": "search_transactions",
-        "description": "Search Japanese real estate transactions",
-        "input_schema": {
-            # ... (see MCP documentation for full schema)
-        }
-    },
-    # ... other tools
-]
-
-response = client.messages.create(
-    model="claude-opus-5-5",
-    max_tokens=1024,
-    tools=tools,
-    messages=[
-        {
-            "role": "user",
-            "content": "What are the most expensive neighborhoods in Tokyo?"
-        }
-    ]
-)
-```
-
----
-
-## Claude Integration Examples
-
-### Example 1: Claude API with Tool Use
-
-```python
-import anthropic
 import json
 import httpx
-
-client = anthropic.Anthropic()
-
-tools = [
-    {
-        "name": "search_transactions",
-        "description": "Search Japanese real estate transactions with filters",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "prefecture_code": {
-                    "type": "string",
-                    "description": "Prefecture code (e.g., '13' for Tokyo)"
-                },
-                "property_types": {
-                    "type": "string",
-                    "description": "Comma-separated types"
-                },
-                "price_min": {"type": "number"},
-                "price_max": {"type": "number"},
-                "year_min": {"type": "integer"},
-                "year_max": {"type": "integer"},
-                "limit": {"type": "integer", "default": 100}
-            }
-        }
-    }
-]
-
-def call_api(tool_name: str, tool_input: dict):
-    """Call the Japan Real Estate API"""
-    params = {k: v for k, v in tool_input.items() if v is not None}
-    
-    if tool_name == "search_transactions":
-        url = "http://localhost:8000/transactions"
-    
-    response = httpx.get(url, params=params)
-    return response.json()
-
-def run_claude_analysis(user_query: str) -> str:
-    """Run an analysis with Claude using tool use"""
-    
-    messages = [{"role": "user", "content": user_query}]
-    
-    while True:
-        response = client.messages.create(
-            model="claude-opus-5-5",
-            max_tokens=2048,
-            tools=tools,
-            messages=messages
-        )
-        
-        if response.stop_reason == "end_turn":
-            for block in response.content:
-                if hasattr(block, "text"):
-                    return block.text
-        
-        if response.stop_reason == "tool_use":
-            messages.append({"role": "assistant", "content": response.content})
-            
-            tool_results = []
-            for block in response.content:
-                if block.type == "tool_use":
-                    result = call_api(block.name, block.input)
-                    tool_results.append({
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": json.dumps(result)
-                    })
-            
-            messages.append({"role": "user", "content": tool_results})
-
-# Example usage
-result = run_claude_analysis(
-    "What are the most expensive neighborhoods in Tokyo for apartments? "
-    "Show me the top 5 with median prices."
-)
-print(result)
-```
-
-### Example 2: Simple Python Script
-
-```python
 from api_client import APIClient
-import pandas as pd
 
+# Option A: Call MCP JSON-RPC 2.0 directly
+resp = httpx.post(
+    "http://localhost:8000/mcp",
+    json={
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "estimate_property_value",
+            "arguments": {
+                "municipality_code": "13103",
+                "area_m2": 65,
+                "building_year": 2015,
+                "listing_price": 95000000,
+            },
+        },
+    },
+    timeout=30.0,
+)
+payload = resp.json()["result"]["content"][0]["text"]
+print(json.dumps(json.loads(payload), indent=2))
+
+# Option B: Use the Python APIClient
 client = APIClient("http://localhost:8000")
-
-# Get statistics
 stats = client.get_stats_summary()
-print(f"Database: {stats['total_records']:,} transactions")
-print(f"Date range: {stats['earliest_year']} to {stats['latest_year']}")
-
-# Get Tokyo district prices
-districts = client.get_price_by_district(
-    prefecture_code="13",
-    property_types="Pre-owned Condominiums, etc.",
-    limit=10
-)
-
-df = pd.DataFrame(districts)
-print("\nTop 10 Most Expensive Tokyo Neighborhoods (Condominiums):")
-print(df[["district_name", "median_price", "transaction_count"]].to_string(index=False))
-
-# Get price trends
-trends = client.get_price_trends(prefecture_code="13", frequency="Yearly")
-df_trends = pd.DataFrame(trends)
-print("\nTokyo Condominium Price Trends (Yearly):")
-print(df_trends[["transaction_year", "volume", "median_price"]].to_string(index=False))
-```
-
-### Example 3: Real Estate Investment Analysis
-
-```python
-from api_client import APIClient
-
-client = APIClient("http://localhost:8000")
-
-def analyze_prefecture(code, name):
-    """Analyze a prefecture's market"""
-    price_stats = client.get_median_price(prefecture_code=code)
-    trends = client.get_price_trends(prefecture_code=code, frequency="Yearly")
-    districts = client.get_price_by_district(prefecture_code=code, limit=5)
-    
-    return {
-        "name": name,
-        "median_price": price_stats.get("median_price", 0),
-        "transaction_count": price_stats.get("transaction_count", 0),
-        "trends": trends,
-        "top_districts": districts
-    }
-
-# Compare prefectures
-tokyo = analyze_prefecture("13", "Tokyo")
-kyoto = analyze_prefecture("26", "Kyoto")
-
-print(f"Tokyo median: ¥{tokyo['median_price']:,} ({tokyo['transaction_count']} transactions)")
-print(f"Kyoto median: ¥{kyoto['median_price']:,} ({kyoto['transaction_count']} transactions)")
-
-price_ratio = tokyo['median_price'] / kyoto['median_price']
-print(f"\nTokyo is {price_ratio:.1f}x more expensive than Kyoto")
+print(f"Database: {stats['total_records']:,} transactions ({stats['earliest_year']}–{stats['latest_year']})")
 ```
 
 ---
 
-## Rate Limiting
+## Data Management
 
-The public API uses **IP-based rate limiting** for fairness.
+### DuckDB Storage & Single-Writer Locking
 
-### Limits
+All data lives in `./data/mlit.duckdb` (bind-mounted into `/app/data/mlit.duckdb`). Because the running `japan-realestate-api` container opens `mlit.duckdb` in read-only mode, DuckDB requires stopping the API while writing updates.
 
-| Limit | Value |
-|-------|-------|
-| Requests per minute | 100 |
-| Burst allowed | None (app-level); up to 200 only via optional nginx configuration |
+The wrapper script `./dbutils/run_monthly_ingest.sh` automates this safely:
+1. Acquires an exclusive lock on `data/.ingest.lock` via `flock`
+2. Stops `japan-realestate-api`
+3. Runs `docker compose run --rm --no-deps api python dbutils/ingest_data.py "$@"` (defaults to `--full` when no arguments are given)
+4. Restarts `japan-realestate-api` automatically on completion or signal (`INT`/`TERM`/`EXIT`)
+
+### Getting an MLIT API Key
+
+Apply for a free MLIT API key at: https://www.reinfolib.mlit.go.jp/api/request/
+
+Once approved, set `MLIT_API_KEY` in your `.env` file (or environment) before running ingestion.
+
+### Ingestion Commands
+
+```bash
+# Recommended wrapper (stops API, ingests, refreshes mv_* tables, restarts API)
+./dbutils/run_monthly_ingest.sh --full
+./dbutils/run_monthly_ingest.sh --recent-years 2
+./dbutils/run_monthly_ingest.sh --incremental
+```
+
+Direct `dbutils/ingest_data.py` CLI flags (for local runs when the API is stopped):
+
+- `--full` — Full historical import (2005–present), FX rate refresh, and `mv_*` rebuild
+- `--recent-years N` — Re-import only the most recent `N` years + FX rate refresh + `mv_*` rebuild
+- `--incremental` — Import only the latest quarter + `mv_*` rebuild
+- `--year YYYY [--prefecture CODE] [--quarter 1-4]` — Import a specific year/prefecture/quarter
+- `--refresh-fx-only` — Refresh FX rates only (no `MLIT_API_KEY` required)
+- `--refresh-views` — Rebuild `mv_*` summary tables and checkpoint (no `MLIT_API_KEY` required)
+- `--db-path PATH` — Target DuckDB file path (defaults to `DUCKDB_PATH`)
+
+To migrate an existing legacy PostgreSQL database into DuckDB, see `dbutils/export_pg_to_duckdb.py`.
+
+### Automated Monthly Updates
+
+MLIT publishes new transaction data quarterly (late April, July, October, January) and occasionally revises historical records. Schedule `./dbutils/run_monthly_ingest.sh` via cron (note `\%` escaping in crontab):
+
+```bash
+mkdir -p ~/japan-realestate/logs
+crontab -e
+```
+
+```cron
+0 3 1 * * /path/to/japan-realestate/dbutils/run_monthly_ingest.sh --recent-years 2 > ~/japan-realestate/logs/ingest-$(date +\%Y\%m\%d).log 2>&1
+```
+
+Verify data after ingestion:
+
+```bash
+curl http://localhost:8000/stats/summary
+```
+
+### Useful Commands
+
+```bash
+# View API logs
+docker compose logs -f api
+
+# Check API logs for errors
+docker compose logs api | grep -i error
+
+# Rebuild and restart after ANY code change (Python or web/ edits)
+docker compose up -d --build
+
+# Restart container without rebuilding (only when no code changed)
+docker compose restart api
+
+# Stop container (data remains in ./data/mlit.duckdb on the host)
+docker compose down
+```
+
+---
+
+## Rate Limiting & Production Reverse Proxy
+
+The public API uses **IP-based rate limiting** (no authentication required):
+
+| Setting | Value |
+|---------|-------|
+| Requests per minute | 100 per IP |
 | Window | 1 minute |
-| Status code when exceeded | 429 (Too Many Requests) |
-
-### What counts?
-
-All API requests count toward the limit, except `/health`.
-
-### What to do if rate limited?
-
-1. **Wait 1 minute** — The limit resets automatically
-2. **Reduce request frequency** — Batch queries when possible
-3. **Use pagination** — Fetch less data per request with `limit` parameter
-4. **Cache results** — Store responses locally to avoid repeated requests
-
-### Example rate limit headers
-
-Every response includes:
-
-```
-X-RateLimit-Limit: 100
-X-RateLimit-Remaining: 87
-X-RateLimit-Reset: 1695206460
-```
-
-Meaning: 100 total, 87 requests remaining, resets at Unix timestamp 1695206460.
+| Status code when exceeded | 429 (`Too Many Requests`) |
+| Response headers | `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` |
+| Exempt paths | `/health`, `/v2`, `/v2/*` (note: `/dashboard/*` API calls count toward the limit) |
 
 ### nginx Configuration for Production
-
-If deploying behind nginx:
 
 ```nginx
 server {
@@ -754,7 +522,7 @@ server {
     ssl_certificate /path/to/cert.pem;
     ssl_certificate_key /path/to/key.pem;
 
-    # Rate limit per IP: 100 req/min (burst up to 200)
+    # Optional edge rate limit per IP: 100 req/min with burst up to 200
     limit_req_zone $binary_remote_addr zone=api_limit:10m rate=100r/m;
     limit_req zone=api_limit burst=200 nodelay;
 
@@ -763,29 +531,20 @@ server {
     add_header X-Frame-Options "DENY" always;
     add_header Strict-Transport-Security "max-age=31536000" always;
 
-    # Proxy all requests
-    location / {
-        proxy_pass http://localhost:8000;
+    # Match --root-path /japan-realestate/api in docker-compose.yml
+    # (or remove --root-path from docker-compose.yml if proxying at `location /`)
+    location /japan-realestate/api/ {
+        proxy_pass http://127.0.0.1:8000/;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $remote_addr;
     }
 }
 ```
 
-**Important:** nginx must **overwrite** `X-Forwarded-For` with `$remote_addr` (as shown above), not append with `$proxy_add_x_forwarded_for`. The app trusts the **first** forwarded IP only when the request comes from a trusted proxy, so appending could let a spoofed leading token evade rate limiting.
-
-**Ops note — set `TRUSTED_PROXY_IPS`:** When deploying behind nginx (or any reverse proxy/load balancer), set the environment variable `TRUSTED_PROXY_IPS` to the IP address(es) of the immediate proxy that connects directly to the app, comma-separated (e.g. `TRUSTED_PROXY_IPS=127.0.0.1,::1`). Without this, the app cannot trust the forwarded headers and app-side rate limiting will see only the proxy's source IP, bucketing all users together.
-
-- The rate-limit trust logic already ignores spoofed `X-Forwarded-For`/`X-Real-IP` headers from untrusted direct clients, falling back to the direct connection address. Both IPv4 and IPv6 addresses are accepted.
-- Multiple trusted proxies can be listed in `TRUSTED_PROXY_IPS` as comma-separated exact IPs.
-- If nginx is not the internet-facing edge and another LB/CDN sits in front of it, `TRUSTED_PROXY_IPS` must still name the **immediate hop that reaches the app**, not arbitrary client ranges.
-
-**Multi-hop deployments (LB/CDN in front of nginx):** When a load balancer or CDN sits in front of nginx, the client IP seen by nginx is the upstream proxy's IP, not the end-user's. Configure nginx real-IP restoration so the app sees the actual client IP — add `set_real_ip_from <lb_cidr>;`, `real_ip_header X-Forwarded-For;`, and `real_ip_recursive on;` in the `server` block (or a shared `http` context), replacing `<lb_cidr>` with the CIDR range(s) of your trusted upstream proxy(ies). This makes `$remote_addr` (and thus `$binary_remote_addr` used by `limit_req`) reflect the real client IP.
-- If `TRUSTED_PROXY_IPS` is unset, app-side rate limiting uses the proxy's source IP rather than the end-user IP.
-
-**CORS:** `CORS_ORIGINS` may remain `*` for the public no-credentials API. If you want browser access narrowed, set it to explicit origin(s) (comma-separated).
-
-**Health note:** `/health` means the API and database connection are up; it does **not** guarantee the database has been populated with transaction data. To confirm data presence, check `/stats/summary` — it returns aggregate counts (zero/null when the DB is empty). `/stats` returns records by year/quarter and may be empty if there are no transactions.
+- **Proxy IP trust (`TRUSTED_PROXY_IPS`)**: Accepts comma-separated exact IPs or CIDRs (e.g., `127.0.0.1,::1,172.16.0.0/12`, already set in `docker-compose.yml`). `resolve_client_ip()` only honors `X-Forwarded-For` / `X-Real-IP` when the immediate peer is in `TRUSTED_PROXY_IPS`, and walks `X-Forwarded-For` **right-to-left** skipping trusted proxy CIDRs so spoofed leading client headers cannot evade rate limits.
+- **Overwrite `X-Forwarded-For`**: Have nginx overwrite `X-Forwarded-For` with `$remote_addr` rather than appending (`$proxy_add_x_forwarded_for`). If a load balancer or CDN sits in front of nginx, restore the real client IP in nginx (`set_real_ip_from <lb_cidr>;`, `real_ip_header X-Forwarded-For;`, `real_ip_recursive on;`).
+- **CORS**: `CORS_ORIGINS` defaults to `*` for the public no-credentials API; set comma-separated origins to restrict browser access.
+- **Health vs. Data**: `/health` only confirms the API and DuckDB connection are up. Check `/stats/summary` to verify transaction data is loaded.
 
 ---
 
@@ -797,58 +556,48 @@ server {
 ┌─────────────────────────────────────────────────────────────┐
 │                        Clients                              │
 ├────────────┬──────────────────────┬────────────────────────┤
-│            │                      │                        │
-│      Streamlit UI           External Agents           Other Apps
-│       (Browser)         (Claude, GPT, etc.)          (Python/JS)
-│            │                      │                        │
-└────────────┼──────────────────────┼────────────────────────┘
-             │                      │
-             │        ┌─────────────┴────────────┐
-             │        │                          │
-      ┌──────▼────────▼──────┐          ┌─────────▼─────────┐
-      │   FastAPI Backend    │          │    MCP Server     │
-      │   (api.py)           │          │ (mcp_server.py)   │
-      │   Port: 8000         │          │ (Wraps API calls) │
-      └──────┬───────────────┘          └────────────────────┘
-             │
-      ┌──────▼────────────────┐
-      │ PostgreSQL Database   │
-      │ (mlit_realestate)     │
-      └───────────────────────┘
+│  Browser   │      AI Agents       │    Python / HTTP       │
+│ (/v2/ SPA) │  (MCP Streamable     │    (APIClient / curl)  │
+│            │   HTTP JSON-RPC)     │                        │
+└─────┬──────┴──────────┬───────────┴────────────┬───────────┘
+      │                 │                        │
+      └─────────────────┼────────────────────────┘
+                        ▼
+      ┌───────────────────────────────────────────────────────┐
+      │     japan-realestate-api (Single Container :8000)     │
+      │  FastAPI (api.py) + Dashboard API (dashboard_api.py)  │
+      │  MCP (mcp_server.py) + Rate Limit (api_security.py)   │
+      │  Static SPA (web/ + assets/) + Snapshots & DB (db.py) │
+      └─────────────────────────┬─────────────────────────────┘
+                                │ read-only
+                                ▼
+      ┌───────────────────────────────────────────────────────┐
+      │         Embedded DuckDB (./data/mlit.duckdb)          │
+      │   Base tables + precomputed mv_* summary tables       │
+      │   (Updated offline via dbutils/run_monthly_ingest.sh) │
+      └───────────────────────────────────────────────────────┘
 ```
 
 ### Technology Stack
 
 ```
-Client Layer
-├── Streamlit (UI)
-├── Claude API (LLM)
-└── Python scripts
+Frontend (served at /v2/)
+├── Vanilla JS (ES modules) + HTML/CSS (web/)
+└── Apache ECharts + GeoJSON maps (web/vendor/, assets/)
 
-API Layer
-├── FastAPI (web framework)
-├── uvicorn (ASGI server)
-├── pydantic (validation)
-└── httpx (async HTTP)
+API & MCP Layer (single FastAPI process)
+├── FastAPI + uvicorn + Pydantic
+├── Dashboard JSON router (dashboard_api.py)
+├── MCP JSON-RPC 2.0 handler (mcp_server.py)
+└── IP rate limiting & trusted proxy resolution (api_security.py)
 
-Database Layer
-├── PostgreSQL (data storage)
-├── psycopg2 (Python driver)
-└── Connection pooling
+Database & Ingestion
+├── DuckDB (embedded read-only in API, data/mlit.duckdb)
+└── Offline MLIT + FX ingestion pipeline (dbutils/ingest_data.py, run_monthly_ingest.sh)
 
 Container
-└── Docker Compose (orchestration)
+└── Docker Compose (single api service)
 ```
-
-### Performance Characteristics
-
-| Endpoint | Latency | Result Size |
-|----------|---------|------------|
-| Reference data | <10ms | Small |
-| Statistics | 100-500ms | Medium |
-| Price trends | 500ms-2s | Medium |
-| Transactions | 1-5s | Large (paginated) |
-| Median price | 100-500ms | Small |
 
 ---
 
@@ -856,39 +605,43 @@ Container
 
 ### Adding API Endpoints
 
-1. Add function to `api.py`
-2. Use `run_query()` helper for database access
-3. Define parameters with FastAPI type hints
-4. Add corresponding method to `api_client.py`
+1. Add the route handler to `api.py` (or `dashboard_api.py` for dashboard-only endpoints)
+2. Use `run_query()` with DuckDB `?` positional placeholders
+3. Define parameters with FastAPI/Pydantic type hints
+4. Add a corresponding method to `api_client.py`
 
 Example:
 ```python
 @app.get("/custom-endpoint")
 def get_custom_data(prefecture_code: str, limit: int = 50):
-    query = "SELECT ... WHERE prefecture_code = %s"
-    results = run_query(query, (prefecture_code,))
-    return results
+    query = "SELECT ... WHERE prefecture_code = ? LIMIT ?"
+    return run_query(query, (prefecture_code, limit))
 ```
 
-### Running Tests
+### Verification & Tests
 
 ```bash
-# Health check
+# Health and database summary check
 curl http://localhost:8000/health
+curl http://localhost:8000/stats/summary
 
-# Test via client
+# Test via Python client
 python -c "from api_client import APIClient; print(APIClient().get_stats_summary())"
+
+# Run unit tests (monkeypatched DB)
+python -m pytest test_area_snapshot.py -v
 ```
 
 ### Development Workflow
 
-1. Edit `api.py`
-2. With `--reload` flag, uvicorn auto-restarts:
+1. Edit `api.py`, `dashboard_api.py`, or `web/`
+2. Run locally with auto-reload for Python changes:
    ```bash
+   export DUCKDB_PATH="./data/mlit.duckdb"
    uvicorn api:app --reload --port 8000
    ```
-3. Test endpoint in http://localhost:8000/docs
-4. Add corresponding method to `api_client.py`
+3. Verify endpoints in http://localhost:8000/docs and UI at http://localhost:8000/v2/
+4. Rebuild the Docker image before deploying: `docker compose up -d --build`
 
 ---
 
@@ -921,7 +674,7 @@ MIT
 An example instance of this project is hosted at https://anil.diwi.org/japan-realestate/
 
 Issues and pull requests welcome. For issues:
-1. Check logs: `docker compose logs -f`
-2. Verify database: `psql -d mlit_realestate -c "SELECT COUNT(*) FROM transactions;"`
-3. Test API: `curl http://localhost:8000/health`
+1. Check logs: `docker compose logs -f api`
+2. Verify database stats: `curl http://localhost:8000/stats/summary`
+3. Test API health: `curl http://localhost:8000/health`
 4. See GitHub issues: https://github.com/AnilDaoud/japan-realestate/issues
