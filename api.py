@@ -19,7 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import psycopg2
 from psycopg2 import InterfaceError, OperationalError
-from psycopg2.errors import QueryCanceled
+from psycopg2.errors import QueryCanceled, UndefinedColumn, UndefinedTable
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -141,6 +141,7 @@ TSUBO_TO_M2 = 3.30579
 M2_TO_TSUBO = 1 / TSUBO_TO_M2
 
 REFERENCE_CACHE_TTL = 3600
+_MAX_CACHE_ENTRIES = 512
 _cache_lock = threading.Lock()
 _ttl_cache: Dict[str, tuple[float, Any]] = {}
 
@@ -152,8 +153,16 @@ def _cached(key: str, loader: Callable[[], Any], ttl: int = REFERENCE_CACHE_TTL)
         if entry is not None and (now - entry[0]) < ttl:
             return entry[1]
     value = loader()
+    now_store = time.time()
     with _cache_lock:
-        _ttl_cache[key] = (time.time(), value)
+        # Evict expired keys and bound total entries to prevent unbounded growth
+        expired = [k for k, (ts, _) in _ttl_cache.items() if (now_store - ts) >= ttl]
+        for k in expired:
+            del _ttl_cache[k]
+        if key not in _ttl_cache and len(_ttl_cache) >= _MAX_CACHE_ENTRIES:
+            oldest_key = min(_ttl_cache, key=lambda k: _ttl_cache[k][0])
+            del _ttl_cache[oldest_key]
+        _ttl_cache[key] = (now_store, value)
     return value
 
 
@@ -305,7 +314,11 @@ def get_db_connection():
     return psycopg2.connect(DATABASE_URL)
 
 
-def run_query(query: str, params: tuple = ()) -> List[Dict[str, Any]]:
+def run_query(
+    query: str,
+    params: tuple = (),
+    reraise_schema_errors: bool = False,
+) -> List[Dict[str, Any]]:
     """Execute a query using the connection pool and return results as list of dicts."""
     pool = _get_pool()
     for attempt in range(2):
@@ -326,6 +339,11 @@ def run_query(query: str, params: tuple = ()) -> List[Dict[str, Any]]:
                 logger.warning("Stale DB connection encountered; retrying once")
                 continue
             logger.exception("Database connection failed after retry")
+            raise HTTPException(status_code=500, detail="Database error")
+        except (UndefinedTable, UndefinedColumn):
+            if reraise_schema_errors:
+                raise
+            logger.exception("Database schema error")
             raise HTTPException(status_code=500, detail="Database error")
         except HTTPException:
             raise
@@ -377,22 +395,46 @@ def get_municipalities(prefecture_code: str):
 @app.get("/districts")
 def get_districts(municipality_codes: str):
     """Get districts for municipalities (comma-separated codes)."""
-    codes = tuple(c.strip() for c in municipality_codes.split(",") if c.strip())
-    if not codes:
+    raw_codes = [c.strip() for c in municipality_codes.split(",") if c.strip()]
+    if not raw_codes:
         raise HTTPException(status_code=400, detail="municipality_codes is required")
-    placeholders = ",".join(["%s"] * len(codes))
-    query = f"""
-    SELECT DISTINCT t.district_name as district_name,
-           t.municipality_code,
-           COALESCE(m.name_en, m.name_ja) as municipality_name
-    FROM transactions t
-    JOIN municipalities m ON m.code = t.municipality_code
-    WHERE t.municipality_code IN ({placeholders})
-      AND t.district_name IS NOT NULL
-      AND t.district_name != ''
-    ORDER BY district_name
-    """
-    return run_query(query, codes)
+    if len(raw_codes) > 50 or any(not re.fullmatch(r"\d{1,5}", c) for c in raw_codes):
+        raise HTTPException(status_code=400, detail="Invalid municipality_codes (expected 1-5 digit codes)")
+    codes = tuple(sorted(set(raw_codes)))
+    cache_key = f"districts:{','.join(codes)}"
+
+    def _load():
+        placeholders = ",".join(["%s"] * len(codes))
+        try:
+            return run_query(
+                f"""
+                SELECT DISTINCT d.district_name as district_name,
+                       d.municipality_code,
+                       COALESCE(m.name_en, m.name_ja) as municipality_name
+                FROM mv_district_options d
+                JOIN municipalities m ON m.code = d.municipality_code
+                WHERE d.municipality_code IN ({placeholders})
+                ORDER BY district_name
+                """,
+                codes,
+                reraise_schema_errors=True,
+            )
+        except (UndefinedTable, UndefinedColumn):
+            logger.warning("mv_district_options unavailable; falling back to transactions")
+        query = f"""
+        SELECT DISTINCT t.district_name as district_name,
+               t.municipality_code,
+               COALESCE(m.name_en, m.name_ja) as municipality_name
+        FROM transactions t
+        JOIN municipalities m ON m.code = t.municipality_code
+        WHERE t.municipality_code IN ({placeholders})
+          AND t.district_name IS NOT NULL
+          AND t.district_name != ''
+        ORDER BY district_name
+        """
+        return run_query(query, codes)
+
+    return _cached(cache_key, _load)
 
 
 def _get_filter_option_values(filter_type: str, fallback_column: str) -> List[str]:
@@ -631,6 +673,84 @@ def get_price_trends(
     frequency: Annotated[str, Query(pattern="^(Quarterly|Yearly)$")] = "Quarterly",
 ):
     """Get historical price trends."""
+    if (
+        frequency == "Quarterly"
+        and prefecture_code
+        and not any(
+            v is not None
+            for v in (
+                districts,
+                structures,
+                floor_plans,
+                price_min,
+                price_max,
+                area_min,
+                area_max,
+                building_year_min,
+                building_year_max,
+                unit_price_min,
+                unit_price_max,
+            )
+        )
+    ):
+        munis = parse_csv_values(municipality_codes)
+        props = parse_csv_values(property_types, get_property_types()) if property_types else None
+        mv_conds: List[str] = ["prefecture_code = %s"]
+        mv_params: List[Any] = [prefecture_code]
+        if year_min is not None:
+            mv_conds.append("transaction_year >= %s")
+            mv_params.append(year_min)
+        if year_max is not None:
+            mv_conds.append("transaction_year <= %s")
+            mv_params.append(year_max)
+
+        try:
+            if munis and len(munis) == 1 and props and len(props) == 1:
+                mv_conds.extend(["municipality_code = %s", "property_type_raw = %s"])
+                mv_params.extend([munis[0], props[0]])
+                return run_query(
+                    f"""
+                    SELECT
+                        transaction_year,
+                        transaction_quarter,
+                        transaction_count as volume,
+                        avg_price,
+                        median_price,
+                        avg_price_m2 as avg_unit_price,
+                        median_price_m2 as median_unit_price
+                    FROM mv_price_trends
+                    WHERE {" AND ".join(mv_conds)}
+                    ORDER BY transaction_year DESC, transaction_quarter DESC
+                    """,
+                    tuple(mv_params),
+                    reraise_schema_errors=True,
+                )
+            if not munis and (not props or len(props) == 1):
+                if not props:
+                    mv_conds.append("is_all_types = TRUE")
+                else:
+                    mv_conds.extend(["is_all_types = FALSE", "property_type_raw = %s"])
+                    mv_params.append(props[0])
+                return run_query(
+                    f"""
+                    SELECT
+                        transaction_year,
+                        transaction_quarter,
+                        transaction_count as volume,
+                        avg_price,
+                        median_price,
+                        avg_price_m2 as avg_unit_price,
+                        median_price_m2 as median_unit_price
+                    FROM mv_prefecture_trends
+                    WHERE {" AND ".join(mv_conds)}
+                    ORDER BY transaction_year DESC, transaction_quarter DESC
+                    """,
+                    tuple(mv_params),
+                    reraise_schema_errors=True,
+                )
+        except (UndefinedTable, UndefinedColumn):
+            logger.warning("MV fast path unavailable in /price-trends; falling back to transactions")
+
     conditions, params = build_filter_conditions(
         prefecture_code=prefecture_code,
         municipality_codes=municipality_codes,

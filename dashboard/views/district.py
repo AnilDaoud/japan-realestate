@@ -12,6 +12,7 @@ from dashboard.formatting import convert_series_fx, get_unit_label
 from dashboard.queries import get_district_price_trends, get_district_rankings
 
 
+@st.fragment
 def render_district_tab(filters: Dict[str, Any], ctx: Dict[str, Any]) -> None:
     st.subheader("District Analysis")
     st.caption("Analyze price trends at the micro-market level by district/chome")

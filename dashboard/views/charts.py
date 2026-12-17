@@ -27,6 +27,7 @@ def _add_period_date(df: pd.DataFrame, frequency: str) -> pd.DataFrame:
     return out
 
 
+@st.fragment
 def render_charts_tab(
     filters: Dict[str, Any],
     ctx: Dict[str, Any],

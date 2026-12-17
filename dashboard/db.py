@@ -6,7 +6,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import pandas as pd
 import psycopg2
 from psycopg2 import InterfaceError, OperationalError
-from psycopg2.errors import QueryCanceled
+from psycopg2.errors import QueryCanceled, UndefinedColumn, UndefinedTable
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
 import streamlit as st
@@ -120,8 +120,8 @@ def build_location_clause(
         clause += " AND t.prefecture_code = %s"
         params.append(prefecture_code)
         if municipality_codes:
-            clause += " AND t.municipality_code = ANY(%s)"
-            params.append(municipality_codes)
+            clause += " AND t.municipality_code = ANY(%s::bpchar[])"
+            params.append(list(municipality_codes))
     return clause, params
 
 
@@ -147,8 +147,8 @@ def build_where_conditions(
 
     if "municipality_codes" not in excluded:
         if filters.get("municipality_codes"):
-            conditions.append(f"{col('municipality_code')} = ANY(%s)")
-            params.append(filters["municipality_codes"])
+            conditions.append(f"{col('municipality_code')} = ANY(%s::bpchar[])")
+            params.append(list(filters["municipality_codes"]))
         elif filters.get("no_municipality_data"):
             conditions.append(f"{col('municipality_code')} IS NULL")
 
@@ -261,6 +261,18 @@ def get_prefectures() -> pd.DataFrame:
 
 @st.cache_data(ttl=86400)
 def get_municipalities(prefecture_code: str) -> pd.DataFrame:
+    try:
+        return run_query(
+            """
+            SELECT municipality_code AS code, name
+            FROM mv_municipality_options
+            WHERE prefecture_code = %s
+            ORDER BY name
+            """,
+            (prefecture_code,),
+        )
+    except (UndefinedTable, UndefinedColumn):
+        logger.warning("mv_municipality_options unavailable; falling back to transactions")
     return run_query(
         """
         SELECT DISTINCT m.code, COALESCE(m.name_en, m.name_ja) as name
@@ -277,21 +289,48 @@ def get_municipalities(prefecture_code: str) -> pd.DataFrame:
 def get_districts(municipality_codes: Optional[List[str]]) -> pd.DataFrame:
     if not municipality_codes:
         return pd.DataFrame(columns=["district_name"])
+    muni_list = list(municipality_codes)
+    try:
+        return run_query(
+            """
+            SELECT DISTINCT district_name
+            FROM mv_district_options
+            WHERE municipality_code = ANY(%s::bpchar[])
+            ORDER BY district_name
+            """,
+            (muni_list,),
+        )
+    except (UndefinedTable, UndefinedColumn):
+        logger.warning("mv_district_options unavailable; falling back to transactions")
     return run_query(
         """
         SELECT DISTINCT district_name
         FROM transactions
-        WHERE municipality_code = ANY(%s)
+        WHERE municipality_code = ANY(%s::bpchar[])
           AND district_name IS NOT NULL
           AND district_name != ''
         ORDER BY district_name
         """,
-        (municipality_codes,),
+        (muni_list,),
     )
 
 
 @st.cache_data(ttl=86400)
 def get_districts_by_prefecture(prefecture_code: str) -> pd.DataFrame:
+    try:
+        return run_query(
+            """
+            SELECT district_name
+            FROM mv_district_options
+            WHERE prefecture_code = %s
+              AND municipality_code IS NULL
+            ORDER BY district_name
+            LIMIT 500
+            """,
+            (prefecture_code,),
+        )
+    except (UndefinedTable, UndefinedColumn):
+        logger.warning("mv_district_options unavailable; falling back to transactions")
     return run_query(
         """
         SELECT DISTINCT district_name
@@ -311,6 +350,21 @@ def get_districts_by_prefecture(prefecture_code: str) -> pd.DataFrame:
 def search_districts(prefecture_code: str, search_term: str) -> pd.DataFrame:
     if not search_term or len(search_term) < 2:
         return pd.DataFrame(columns=["district_name", "tx_count"])
+    try:
+        return run_query(
+            """
+            SELECT district_name, SUM(tx_count)::BIGINT AS tx_count
+            FROM mv_district_options
+            WHERE prefecture_code = %s
+              AND district_name ILIKE %s
+            GROUP BY district_name
+            ORDER BY tx_count DESC
+            LIMIT 50
+            """,
+            (prefecture_code, f"%{search_term}%"),
+        )
+    except (UndefinedTable, UndefinedColumn):
+        logger.warning("mv_district_options unavailable; falling back to transactions")
     return run_query(
         """
         SELECT district_name, COUNT(*) as tx_count

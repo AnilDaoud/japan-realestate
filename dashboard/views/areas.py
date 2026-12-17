@@ -10,6 +10,7 @@ from dashboard.maps import render_prefecture_choropleth, render_tokyo_ward_choro
 from dashboard.queries import get_area_comparison_data, get_prefecture_comparison_data
 
 
+@st.fragment
 def render_areas_tab(filters: Dict[str, Any], ctx: Dict[str, Any]) -> None:
     pref_name = ctx["prefecture_name"]
     pref_code = filters.get("prefecture_code")

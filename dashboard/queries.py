@@ -1,8 +1,10 @@
 """Domain query functions for KPIs, Charts, Area Comparison, Cohorts, Districts, and Insights."""
 
+import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
+from psycopg2.errors import UndefinedColumn, UndefinedTable
 import streamlit as st
 
 from dashboard.config import INSIGHT_PROPERTY_TYPES
@@ -21,6 +23,26 @@ from snapshot_utils import (
     build_snapshot_size_band_query,
     empty_snapshot_municipality,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _has_no_advanced_filters(filters: Dict[str, Any]) -> bool:
+    """Return True when only default quality + location + property type + year range filters apply."""
+    if filters.get("quality_filter", "exclude_critical") != "exclude_critical":
+        return False
+    return not any(
+        filters.get(k)
+        for k in (
+            "districts",
+            "structures",
+            "floor_plans",
+            "building_year_range",
+            "price_range",
+            "price_m2_range",
+            "area_range",
+        )
+    )
 
 
 # =============================================================================
@@ -48,6 +70,94 @@ def get_latest_median_and_yoy(
     filters: Dict[str, Any],
 ) -> Tuple[Optional[float], Optional[str], Optional[int], Optional[int], Optional[float]]:
     """Get latest-quarter median unit price and YoY % change using unified filters."""
+    pref = filters.get("prefecture_code")
+    if _has_no_advanced_filters(filters) and pref:
+        yr_lo, yr_hi = filters.get("year_range", (2005, 2026))
+        munis = filters.get("municipality_codes") or []
+        props = filters.get("property_types") or []
+        no_muni = bool(filters.get("no_municipality_data"))
+        try:
+            mv_df = None
+            if len(props) == 1 and len(munis) == 1:
+                mv_df = run_query(
+                    """
+                    SELECT transaction_year, transaction_quarter, median_price_m2
+                    FROM mv_price_trends
+                    WHERE prefecture_code = %s
+                      AND municipality_code = %s
+                      AND property_type_raw = %s
+                      AND property_type_key IS NOT NULL
+                      AND transaction_year BETWEEN %s AND %s
+                    ORDER BY transaction_year DESC, transaction_quarter DESC
+                    """,
+                    (pref, munis[0], props[0], int(yr_lo) - 1, int(yr_hi)),
+                )
+            elif len(props) == 1 and no_muni and not munis:
+                mv_df = run_query(
+                    """
+                    SELECT transaction_year, transaction_quarter, median_price_m2
+                    FROM mv_price_trends
+                    WHERE prefecture_code = %s
+                      AND municipality_code IS NULL
+                      AND property_type_raw = %s
+                      AND property_type_key IS NOT NULL
+                      AND transaction_year BETWEEN %s AND %s
+                    ORDER BY transaction_year DESC, transaction_quarter DESC
+                    """,
+                    (pref, props[0], int(yr_lo) - 1, int(yr_hi)),
+                )
+            elif not munis and not no_muni and len(props) <= 1:
+                if not props:
+                    mv_df = run_query(
+                        """
+                        SELECT transaction_year, transaction_quarter, median_price_m2
+                        FROM mv_prefecture_trends
+                        WHERE prefecture_code = %s
+                          AND is_all_types = TRUE
+                          AND transaction_year BETWEEN %s AND %s
+                        ORDER BY transaction_year DESC, transaction_quarter DESC
+                        """,
+                        (pref, int(yr_lo) - 1, int(yr_hi)),
+                    )
+                else:
+                    mv_df = run_query(
+                        """
+                        SELECT transaction_year, transaction_quarter, median_price_m2
+                        FROM mv_prefecture_trends
+                        WHERE prefecture_code = %s
+                          AND is_all_types = FALSE
+                          AND property_type_raw = %s
+                          AND transaction_year BETWEEN %s AND %s
+                        ORDER BY transaction_year DESC, transaction_quarter DESC
+                        """,
+                        (pref, props[0], int(yr_lo) - 1, int(yr_hi)),
+                    )
+
+            if mv_df is not None:
+                if mv_df.empty:
+                    return None, None, None, None, None
+                in_range = mv_df[mv_df["transaction_year"] >= int(yr_lo)]
+                if in_range.empty or pd.isna(in_range["median_price_m2"].iloc[0]):
+                    return None, None, None, None, None
+                latest_year = int(in_range["transaction_year"].iloc[0])
+                latest_quarter = int(in_range["transaction_quarter"].iloc[0])
+                cur_med = float(in_range["median_price_m2"].iloc[0])
+                prev_rows = mv_df[
+                    (mv_df["transaction_year"] == latest_year - 1)
+                    & (mv_df["transaction_quarter"] == latest_quarter)
+                ]
+                prev_med = (
+                    float(prev_rows["median_price_m2"].iloc[0])
+                    if not prev_rows.empty
+                    and pd.notna(prev_rows["median_price_m2"].iloc[0])
+                    and prev_rows["median_price_m2"].iloc[0]
+                    else None
+                )
+                yoy_pct = ((cur_med - prev_med) / prev_med * 100.0) if prev_med and prev_med > 0 else None
+                return cur_med, f"{latest_year} Q{latest_quarter}", latest_year, latest_quarter, yoy_pct
+        except (UndefinedTable, UndefinedColumn):
+            logger.warning("MV fast path unavailable in get_latest_median_and_yoy; falling back to transactions")
+
     conditions, params = build_where_conditions(filters, table_alias="t.")
     conditions.append("t.transaction_quarter IS NOT NULL")
     where_sql = " WHERE " + " AND ".join(conditions)
@@ -101,6 +211,105 @@ def get_price_trends(
     frequency: str = "Quarterly",
     by_municipality: bool = False,
 ) -> pd.DataFrame:
+    pref = filters.get("prefecture_code")
+    if frequency == "Quarterly" and _has_no_advanced_filters(filters) and pref:
+        yr_lo, yr_hi = filters.get("year_range", (2005, 2026))
+        munis = filters.get("municipality_codes") or []
+        props = filters.get("property_types") or []
+        no_muni = bool(filters.get("no_municipality_data"))
+        try:
+            # Case 1: Municipality-level or no_municipality_data with 1 property type
+            if len(props) == 1 and (
+                len(munis) == 1
+                or (len(munis) >= 2 and by_municipality)
+                or (no_muni and not munis and not by_municipality)
+            ):
+                muni_cols = "t.municipality_code, COALESCE(m.name_en, m.name_ja) as ward, " if by_municipality else ""
+                muni_join = "LEFT JOIN municipalities m ON t.municipality_code = m.code " if by_municipality else ""
+                order_by = "t.transaction_year, t.transaction_quarter" + (", ward" if by_municipality else "")
+                if munis:
+                    return run_query(
+                        f"""
+                        SELECT
+                            {muni_cols}
+                            t.transaction_year,
+                            t.transaction_quarter,
+                            t.transaction_count,
+                            ROUND(t.avg_price_m2) as avg_price_m2,
+                            t.median_price_m2::DOUBLE PRECISION as median_price_m2,
+                            ROUND(t.avg_price) as avg_price
+                        FROM mv_price_trends t
+                        {muni_join}
+                        WHERE t.prefecture_code = %s
+                          AND t.municipality_code = ANY(%s::bpchar[])
+                          AND t.property_type_raw = %s
+                          AND t.property_type_key IS NOT NULL
+                          AND t.transaction_year BETWEEN %s AND %s
+                        ORDER BY {order_by}
+                        """,
+                        (pref, list(munis), props[0], int(yr_lo), int(yr_hi)),
+                    )
+                return run_query(
+                    f"""
+                    SELECT
+                        t.transaction_year,
+                        t.transaction_quarter,
+                        t.transaction_count,
+                        ROUND(t.avg_price_m2) as avg_price_m2,
+                        t.median_price_m2::DOUBLE PRECISION as median_price_m2,
+                        ROUND(t.avg_price) as avg_price
+                    FROM mv_price_trends t
+                    WHERE t.prefecture_code = %s
+                      AND t.municipality_code IS NULL
+                      AND t.property_type_raw = %s
+                      AND t.property_type_key IS NOT NULL
+                      AND t.transaction_year BETWEEN %s AND %s
+                    ORDER BY t.transaction_year, t.transaction_quarter
+                    """,
+                    (pref, props[0], int(yr_lo), int(yr_hi)),
+                )
+
+            # Case 2: Prefecture-wide (0 or 1 property type)
+            if not munis and not no_muni and not by_municipality and len(props) <= 1:
+                if not props:
+                    return run_query(
+                        """
+                        SELECT
+                            transaction_year,
+                            transaction_quarter,
+                            transaction_count,
+                            ROUND(avg_price_m2) as avg_price_m2,
+                            median_price_m2::DOUBLE PRECISION as median_price_m2,
+                            ROUND(avg_price) as avg_price
+                        FROM mv_prefecture_trends
+                        WHERE prefecture_code = %s
+                          AND is_all_types = TRUE
+                          AND transaction_year BETWEEN %s AND %s
+                        ORDER BY transaction_year, transaction_quarter
+                        """,
+                        (pref, int(yr_lo), int(yr_hi)),
+                    )
+                return run_query(
+                    """
+                    SELECT
+                        transaction_year,
+                        transaction_quarter,
+                        transaction_count,
+                        ROUND(avg_price_m2) as avg_price_m2,
+                        median_price_m2::DOUBLE PRECISION as median_price_m2,
+                        ROUND(avg_price) as avg_price
+                    FROM mv_prefecture_trends
+                    WHERE prefecture_code = %s
+                      AND is_all_types = FALSE
+                      AND property_type_raw = %s
+                      AND transaction_year BETWEEN %s AND %s
+                    ORDER BY transaction_year, transaction_quarter
+                    """,
+                    (pref, props[0], int(yr_lo), int(yr_hi)),
+                )
+        except (UndefinedTable, UndefinedColumn):
+            logger.warning("MV fast path unavailable in get_price_trends; falling back to transactions")
+
     muni_cols = "t.municipality_code, COALESCE(m.name_en, m.name_ja) as ward, " if by_municipality else ""
     muni_group = "t.municipality_code, COALESCE(m.name_en, m.name_ja), " if by_municipality else ""
 
@@ -181,6 +390,50 @@ def get_scatter_data(
 def get_area_comparison_data(filters: Dict[str, Any], latest_only: bool = False) -> pd.DataFrame:
     """Municipality comparison within active prefecture respecting all non-muni/district filters."""
     year_start, year_end = filters.get("year_range", (2005, 2026))
+    pref = filters.get("prefecture_code")
+    props = filters.get("property_types") or []
+    if latest_only and _has_no_advanced_filters(filters) and pref and len(props) == 1:
+        prev_year = year_end - 1
+        try:
+            df = run_query(
+                """
+                SELECT
+                    municipality_code,
+                    name,
+                    COALESCE(MAX(transactions) FILTER (WHERE transaction_year = %s), 0)::BIGINT as transactions,
+                    ROUND(MAX(avg_price_m2) FILTER (WHERE transaction_year = %s)) as avg_price_m2,
+                    MAX(median_price_m2) FILTER (WHERE transaction_year = %s) as median_price_m2,
+                    MAX(median_price_m2) FILTER (WHERE transaction_year = %s) as latest_median_m2,
+                    MAX(median_price_m2) FILTER (WHERE transaction_year = %s) as prev_median_m2
+                FROM mv_ward_stats
+                WHERE prefecture_code = %s
+                  AND property_type_raw = %s
+                  AND transaction_year IN (%s, %s)
+                GROUP BY municipality_code, name
+                HAVING COALESCE(MAX(transactions) FILTER (WHERE transaction_year = %s), 0) >= 5
+                ORDER BY median_price_m2 DESC NULLS LAST
+                """,
+                (
+                    year_end,
+                    year_end,
+                    year_end,
+                    year_end,
+                    prev_year,
+                    pref,
+                    props[0],
+                    year_end,
+                    prev_year,
+                    year_end,
+                ),
+            )
+            if not df.empty:
+                cur = pd.to_numeric(df["latest_median_m2"], errors="coerce")
+                prev = pd.to_numeric(df["prev_median_m2"], errors="coerce")
+                df["yoy_pct"] = ((cur - prev) / prev * 100.0).where(prev > 0)
+            return df
+        except (UndefinedTable, UndefinedColumn):
+            logger.warning("mv_ward_stats unavailable in get_area_comparison_data; falling back to transactions")
+
     effective_filters = dict(filters)
     if latest_only:
         effective_filters["year_range"] = (year_end, year_end)
@@ -224,6 +477,48 @@ def get_area_comparison_data(filters: Dict[str, Any], latest_only: bool = False)
 def get_prefecture_comparison_data(filters: Dict[str, Any], latest_only: bool = False) -> pd.DataFrame:
     """All-Japan 47-prefecture comparison for the national choropleth."""
     year_start, year_end = filters.get("year_range", (2005, 2026))
+    props = filters.get("property_types") or []
+    if latest_only and _has_no_advanced_filters(filters) and len(props) <= 1:
+        prev_year = year_end - 1
+        try:
+            prop_filter = "is_all_types = TRUE" if not props else "is_all_types = FALSE AND property_type_raw = %s"
+            params: List[Any] = [
+                year_end,
+                year_end,
+                year_end,
+                year_end,
+                prev_year,
+            ]
+            if props:
+                params.append(props[0])
+            params.extend([year_end, prev_year, year_end])
+            df = run_query(
+                f"""
+                SELECT
+                    prefecture_code,
+                    name,
+                    COALESCE(MAX(transactions) FILTER (WHERE transaction_year = %s), 0)::BIGINT as transactions,
+                    ROUND(MAX(avg_price_m2) FILTER (WHERE transaction_year = %s)) as avg_price_m2,
+                    MAX(median_price_m2) FILTER (WHERE transaction_year = %s) as median_price_m2,
+                    MAX(median_price_m2) FILTER (WHERE transaction_year = %s) as latest_median_m2,
+                    MAX(median_price_m2) FILTER (WHERE transaction_year = %s) as prev_median_m2
+                FROM mv_prefecture_yearly
+                WHERE {prop_filter}
+                  AND transaction_year IN (%s, %s)
+                GROUP BY prefecture_code, name
+                HAVING COALESCE(MAX(transactions) FILTER (WHERE transaction_year = %s), 0) >= 10
+                ORDER BY median_price_m2 DESC NULLS LAST
+                """,
+                params,
+            )
+            if not df.empty:
+                cur = pd.to_numeric(df["latest_median_m2"], errors="coerce")
+                prev = pd.to_numeric(df["prev_median_m2"], errors="coerce")
+                df["yoy_pct"] = ((cur - prev) / prev * 100.0).where(prev > 0)
+            return df
+        except (UndefinedTable, UndefinedColumn):
+            logger.warning("mv_prefecture_yearly unavailable in get_prefecture_comparison_data; falling back to transactions")
+
     yr_lo = year_end if latest_only else year_start
     yr_hi = year_end
     prev_year = year_end - 1
@@ -456,6 +751,25 @@ def get_district_price_trends(
 
 @st.cache_data(ttl=86400)
 def get_rural_surge_data(quality_filter: str = "exclude_critical", max_year: int = 2026) -> pd.DataFrame:
+    if quality_filter == "exclude_critical":
+        try:
+            return run_query(
+                """
+                SELECT
+                    name as prefecture,
+                    transaction_year as year,
+                    median_price_m2 as median_price
+                FROM mv_prefecture_yearly
+                WHERE is_all_types = TRUE
+                  AND transaction_year BETWEEN 2016 AND %s
+                  AND transactions >= 30
+                ORDER BY name, transaction_year
+                """,
+                (int(max_year),),
+            )
+        except (UndefinedTable, UndefinedColumn):
+            logger.warning("mv_prefecture_yearly unavailable in get_rural_surge_data; falling back to transactions")
+
     quality_clause, _ = get_data_quality_filter(quality_filter)
     query = f"""
         SELECT
@@ -750,6 +1064,27 @@ def get_road_width_data(quality_filter="exclude_critical", prefecture_code=None,
 
 @st.cache_data(ttl=86400)
 def get_tokyo_ward_rankings_data(quality_filter="exclude_critical"):
+    if quality_filter == "exclude_critical":
+        try:
+            return run_query(
+                """
+                SELECT
+                    transaction_year,
+                    name_en as ward,
+                    median_price_m2 as median_price,
+                    transactions as n
+                FROM mv_ward_stats
+                WHERE prefecture_code = '13'
+                  AND property_type_raw = 'Pre-owned Condominiums, etc.'
+                  AND transaction_year >= 2010
+                  AND name_en LIKE '%%Ward%%'
+                  AND transactions >= 20
+                ORDER BY transaction_year, median_price DESC
+                """
+            )
+        except (UndefinedTable, UndefinedColumn):
+            logger.warning("mv_ward_stats unavailable in get_tokyo_ward_rankings_data; falling back to transactions")
+
     quality_clause, _ = get_data_quality_filter(quality_filter)
     query = f"""
         SELECT t.transaction_year,
@@ -885,8 +1220,8 @@ def get_property_type_trends(filters: Dict[str, Any]) -> pd.DataFrame:
     params: List[Any] = [prefecture_code, INSIGHT_PROPERTY_TYPES, year_start, year_end]
 
     if municipality_codes:
-        query += " AND t.municipality_code = ANY(%s)"
-        params.append(municipality_codes)
+        query += " AND t.municipality_code = ANY(%s::bpchar[])"
+        params.append(list(municipality_codes))
 
     query += """
         GROUP BY t.property_type_raw, t.transaction_year
