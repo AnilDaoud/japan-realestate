@@ -45,6 +45,11 @@ Thumbs.db
 #favicon
 favicon.ico
 favicon.png
+!web/favicon.ico
+
+# Host-specific ops artifacts (nginx headers runbook, Matomo loader) — kept on disk, not published
+web/js/matomo-loader.js
+deploy/
 
 # Debug
 dbutils/debug/
