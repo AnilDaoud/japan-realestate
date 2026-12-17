@@ -1,28 +1,38 @@
 """
 MLIT Data Ingestion Pipeline
 =============================
-Fetches transaction data from MLIT API and loads into PostgreSQL.
+Fetches transaction data from MLIT API and loads into DuckDB.
 
 Usage:
-    python ingest_data.py --year 2023 --prefecture 13
-    python ingest_data.py --full --prefecture 13
-    python ingest_data.py --recent-years 2
-    python ingest_data.py --incremental
-    python ingest_data.py --refresh-fx-only
-    python ingest_data.py --refresh-views
+    python dbutils/ingest_data.py --year 2023 --prefecture 13
+    python dbutils/ingest_data.py --full --prefecture 13
+    python dbutils/ingest_data.py --recent-years 2
+    python dbutils/ingest_data.py --incremental
+    python dbutils/ingest_data.py --refresh-fx-only
+    python dbutils/ingest_data.py --refresh-views
 """
 
 import argparse
+from datetime import date, datetime, timezone
 import hashlib
 import os
+from pathlib import Path
+import re
 import sys
-from datetime import datetime, date, timezone
-from typing import List, Dict, Any, Optional
 import time
+from typing import Any, Dict, List, Optional
 
-import psycopg2
-from psycopg2.extras import execute_values
+import duckdb
 import requests
+
+# Ensure repo root is importable when invoked as `python dbutils/ingest_data.py`
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from dbutils.duckdb_schema import (  # noqa: E402
+    configure_utc_logging,
+    create_base_tables,
+    refresh_summary_tables,
+)
 
 
 # =============================================================================
@@ -144,10 +154,19 @@ class MLITApiClient:
         except requests.RequestException as e:
             raise Exception(f"API request failed: {e}")
 
-DATABASE_URL = os.environ.get(
-    "DATABASE_URL",
-    "postgresql://localhost/mlit_realestate"
-)
+DUCKDB_PATH = os.environ.get("DUCKDB_PATH", "/app/data/mlit.duckdb")
+_MEMORY_LIMIT_RE = re.compile(r"^\d+(?:B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)$")
+
+
+def _validated_ingest_memory_limit() -> str:
+    raw = os.environ.get("DUCKDB_INGEST_MEMORY_LIMIT", "1GB").strip()
+    if not _MEMORY_LIMIT_RE.match(raw):
+        raise ValueError(f"Invalid DUCKDB_INGEST_MEMORY_LIMIT: {raw!r}")
+    return raw
+
+
+DUCKDB_INGEST_MEMORY_LIMIT = _validated_ingest_memory_limit()
+DUCKDB_INGEST_THREADS = max(1, int(os.environ.get("DUCKDB_INGEST_THREADS", "2")))
 
 API_KEY = os.environ.get("MLIT_API_KEY", "YOUR_API_KEY_HERE")
 
@@ -252,6 +271,59 @@ def generate_record_hash(record: Dict[str, Any]) -> str:
     return hashlib.sha256(key_string.encode()).hexdigest()[:32]
 
 
+def categorize_price(price: Optional[int]) -> Optional[str]:
+    """Mirror PostgreSQL categorize_price() trigger helper."""
+    if price is None:
+        return None
+    if price < 10_000_000:
+        return "<10M"
+    if price < 20_000_000:
+        return "10-20M"
+    if price < 30_000_000:
+        return "20-30M"
+    if price < 50_000_000:
+        return "30-50M"
+    if price < 80_000_000:
+        return "50-80M"
+    if price < 100_000_000:
+        return "80-100M"
+    if price < 200_000_000:
+        return "100-200M"
+    return "200M+"
+
+
+def categorize_area(area: Optional[float]) -> Optional[str]:
+    """Mirror PostgreSQL categorize_area() trigger helper."""
+    if area is None:
+        return None
+    if area < 30:
+        return "<30m2"
+    if area < 50:
+        return "30-50m2"
+    if area < 70:
+        return "50-70m2"
+    if area < 100:
+        return "70-100m2"
+    if area < 150:
+        return "100-150m2"
+    return "150m2+"
+
+
+def categorize_age(age: Optional[int]) -> Optional[str]:
+    """Mirror PostgreSQL categorize_age() trigger helper."""
+    if age is None:
+        return None
+    if age < 5:
+        return "<5yr"
+    if age < 10:
+        return "5-10yr"
+    if age < 20:
+        return "10-20yr"
+    if age < 30:
+        return "20-30yr"
+    return "30yr+"
+
+
 def transform_record(
     record: Dict[str, Any],
     prefecture_code: str,
@@ -260,11 +332,8 @@ def transform_record(
 ) -> Dict[str, Any]:
     source_hash = generate_record_hash(record)
 
-    muni_code = record.get("MunicipalityCode", "")
-    if muni_code and len(muni_code) == 5:
-        municipality_code = muni_code
-    else:
-        municipality_code = None
+    muni_code = str(record.get("MunicipalityCode") or "").strip()
+    municipality_code = muni_code if len(muni_code) == 5 else None
 
     property_type_raw = clean_text(record.get("Type")) or ""
     property_type_id = PROPERTY_TYPE_MAP.get(property_type_raw)
@@ -279,21 +348,35 @@ def transform_record(
     floor_area_ratio = parse_numeric(record.get("FloorAreaRatio"))
     building_year = parse_building_year(record.get("BuildingYear"))
 
+    trade_price_int = int(trade_price) if trade_price else None
+    unit_price_int = int(unit_price) if unit_price else None
+    if (
+        unit_price_int is None
+        and trade_price_int is not None
+        and area_m2 is not None
+        and area_m2 > 0
+    ):
+        unit_price_int = int(round(trade_price_int / area_m2))
+
+    building_age = (year - building_year) if building_year is not None else None
+    eff_quarter = quarter if quarter else parse_quarter_from_period(record.get("Period", ""))
+
     return {
         "source_hash": source_hash,
         "price_classification": record.get("PriceCategory", "01")[:2] if record.get("PriceCategory") else "01",
-        "prefecture_code": prefecture_code,
+        "prefecture_code": str(prefecture_code).strip(),
         "municipality_code": municipality_code,
         "municipality_name": clean_text(record.get("Municipality")) or "",
         "district_name": clean_text(record.get("DistrictName")),
         "property_type_id": property_type_id,
         "property_type_raw": property_type_raw or None,
-        "trade_price": int(trade_price) if trade_price else None,
-        "unit_price": int(unit_price) if unit_price else None,
+        "trade_price": trade_price_int,
+        "unit_price": unit_price_int,
         "area_m2": area_m2,
         "total_floor_area_m2": total_floor_area,
         "floor_plan": clean_text(record.get("FloorPlan")),
         "building_year": building_year,
+        "building_age": building_age,
         "structure": clean_text(record.get("Structure")),
         "land_shape": clean_text(record.get("LandShape")),
         "frontage_m": frontage,
@@ -304,92 +387,172 @@ def transform_record(
         "coverage_ratio": int(coverage_ratio) if coverage_ratio else None,
         "floor_area_ratio": int(floor_area_ratio) if floor_area_ratio else None,
         "transaction_year": year,
-        "transaction_quarter": quarter if quarter else parse_quarter_from_period(record.get("Period", "")),
+        "transaction_quarter": eff_quarter,
         "transaction_period": clean_text(record.get("Period")),
         "renovation": clean_text(record.get("Renovation")),
         "remarks": clean_text(record.get("Remarks")),
+        "price_category": categorize_price(trade_price_int),
+        "size_category": categorize_area(area_m2),
+        "age_category": categorize_age(building_age),
     }
 
 
-def get_db_connection():
-    return psycopg2.connect(DATABASE_URL)
+def get_db_connection(db_path: Optional[str] = None):
+    """Open read-write DuckDB connection with bounded memory/threads and ensure schema."""
+    target = Path(db_path or DUCKDB_PATH)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = duckdb.connect(str(target))
+    try:
+        conn.execute(f"SET memory_limit = '{DUCKDB_INGEST_MEMORY_LIMIT}'")
+        conn.execute(f"SET threads = {DUCKDB_INGEST_THREADS}")
+        create_base_tables(conn)
+    except Exception:
+        conn.close()
+        raise
+    return conn
 
 
 def ensure_prefecture_exists(conn, code: str, name_en: str):
-    with conn.cursor() as cur:
-        cur.execute("""
-            INSERT INTO prefectures (code, name_ja, name_en)
-            VALUES (%s, %s, %s)
-            ON CONFLICT (code) DO NOTHING
-        """, (code, name_en, name_en))
-    conn.commit()
+    code_clean = str(code).strip()
+    conn.execute(
+        """
+        INSERT INTO prefectures (code, name_ja, name_en)
+        VALUES (?, ?, ?)
+        ON CONFLICT (code) DO NOTHING
+        """,
+        [code_clean, name_en, name_en],
+    )
 
 
 def ensure_municipalities_batch(conn, municipalities: Dict[str, str], prefecture_code: str):
     if not municipalities:
         return
-    rows = [
-        (code, prefecture_code, name, name)
-        for code, name in municipalities.items()
-        if code and len(code) == 5
-    ]
+    pref_clean = str(prefecture_code).strip()
+    seen_codes = set()
+    rows = []
+    for raw_code, name in municipalities.items():
+        code = str(raw_code or "").strip()
+        if len(code) != 5 or code in seen_codes:
+            continue
+        seen_codes.add(code)
+        rows.append((code, pref_clean, name, name))
     if not rows:
         return
-    with conn.cursor() as cur:
-        execute_values(
-            cur,
-            """
-            INSERT INTO municipalities (code, prefecture_code, name_ja, name_en)
-            VALUES %s
-            ON CONFLICT (code) DO NOTHING
-            """,
-            rows,
-            page_size=500,
-        )
-    conn.commit()
+    conn.executemany(
+        """
+        INSERT OR IGNORE INTO municipalities (code, prefecture_code, name_ja, name_en)
+        VALUES (?, ?, ?, ?)
+        """,
+        rows,
+    )
+
+
+_TX_STAGE_COLUMNS = [
+    ("source_hash", "VARCHAR"),
+    ("price_classification", "VARCHAR"),
+    ("prefecture_code", "VARCHAR"),
+    ("municipality_code", "VARCHAR"),
+    ("district_name", "VARCHAR"),
+    ("property_type_id", "INTEGER"),
+    ("property_type_raw", "VARCHAR"),
+    ("trade_price", "BIGINT"),
+    ("unit_price", "INTEGER"),
+    ("area_m2", "DECIMAL(10, 2)"),
+    ("total_floor_area_m2", "DECIMAL(10, 2)"),
+    ("floor_plan", "VARCHAR"),
+    ("building_year", "SMALLINT"),
+    ("building_age", "SMALLINT"),
+    ("structure", "VARCHAR"),
+    ("land_shape", "VARCHAR"),
+    ("frontage_m", "DECIMAL(6, 2)"),
+    ("road_direction", "VARCHAR"),
+    ("road_type", "VARCHAR"),
+    ("road_width_m", "DECIMAL(5, 2)"),
+    ("city_planning", "VARCHAR"),
+    ("coverage_ratio", "SMALLINT"),
+    ("floor_area_ratio", "SMALLINT"),
+    ("transaction_year", "SMALLINT"),
+    ("transaction_quarter", "SMALLINT"),
+    ("transaction_period", "VARCHAR"),
+    ("renovation", "VARCHAR"),
+    ("remarks", "VARCHAR"),
+    ("price_category", "VARCHAR"),
+    ("size_category", "VARCHAR"),
+    ("age_category", "VARCHAR"),
+]
 
 
 def insert_transactions(conn, records: List[Dict[str, Any]], prefecture_code: str) -> int:
     if not records:
         return 0
 
-    # Batch-ensure all municipalities exist in a single roundtrip
     seen_municipalities: Dict[str, str] = {}
+    deduped_records: List[Dict[str, Any]] = []
+    seen_hashes = set()
     for record in records:
         muni_code = record.get("municipality_code")
         if muni_code and len(muni_code) == 5 and muni_code not in seen_municipalities:
             seen_municipalities[muni_code] = record.get("municipality_name", "")
+        sh = record.get("source_hash")
+        if sh and sh in seen_hashes:
+            continue
+        if sh:
+            seen_hashes.add(sh)
+        deduped_records.append(record)
+
     ensure_municipalities_batch(conn, seen_municipalities, prefecture_code)
 
-    columns = [
-        "source_hash", "price_classification", "prefecture_code",
-        "municipality_code", "district_name", "property_type_id",
-        "property_type_raw", "trade_price", "unit_price", "area_m2",
-        "total_floor_area_m2", "floor_plan", "building_year", "structure",
-        "land_shape", "frontage_m", "road_direction", "road_type",
-        "road_width_m", "city_planning", "coverage_ratio", "floor_area_ratio",
-        "transaction_year", "transaction_quarter", "transaction_period",
-        "renovation", "remarks"
-    ]
+    columns = [col for col, _ in _TX_STAGE_COLUMNS]
+    col_defs = ", ".join(f"{col} {dtype}" for col, dtype in _TX_STAGE_COLUMNS)
+    col_list = ", ".join(columns)
+    stage_select_cols = ", ".join(f"s.{col}" for col in columns)
+    placeholders = ", ".join(["?"] * len(columns))
+    values = [tuple(record.get(col) for col in columns) for record in deduped_records]
 
-    values = [
-        tuple(record.get(col) for col in columns)
-        for record in records
-    ]
-
-    insert_sql = f"""
-        INSERT INTO transactions ({', '.join(columns)})
-        VALUES %s
-        ON CONFLICT (source_hash) DO NOTHING
-        RETURNING 1
-    """
-
-    with conn.cursor() as cur:
-        inserted_rows = execute_values(cur, insert_sql, values, page_size=1000, fetch=True)
-        inserted = len(inserted_rows)
-
-    conn.commit()
-    return inserted
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        conn.execute(f"CREATE OR REPLACE TEMP TABLE _ingest_stage ({col_defs})")
+        conn.executemany(
+            f"INSERT INTO _ingest_stage ({col_list}) VALUES ({placeholders})",
+            values,
+        )
+        conn.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE _ingest_new AS
+            SELECT {stage_select_cols}
+            FROM _ingest_stage s
+            WHERE NOT EXISTS (
+                SELECT 1 FROM transactions t WHERE t.source_hash = s.source_hash
+            )
+            """
+        )
+        inserted = conn.execute("SELECT COUNT(*) FROM _ingest_new").fetchone()[0]
+        if inserted > 0:
+            base_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM transactions").fetchone()[0]
+            conn.execute(
+                f"""
+                INSERT INTO transactions (
+                    id, {col_list}, created_at, updated_at
+                )
+                SELECT
+                    ? + ROW_NUMBER() OVER (),
+                    {col_list},
+                    NOW(),
+                    NOW()
+                FROM _ingest_new
+                """,
+                [base_id],
+            )
+        conn.execute("DROP TABLE IF EXISTS _ingest_new")
+        conn.execute("DROP TABLE IF EXISTS _ingest_stage")
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    return int(inserted)
 
 
 def ingest_prefecture_year(
@@ -564,37 +727,30 @@ def ingest_incremental(client: MLITApiClient, conn):
 
 
 def refresh_views_and_metadata(conn, inserted_count: Optional[int] = None):
-    """Refresh materialized views, run ANALYZE, and record pipeline metadata."""
-    print("\nRefreshing materialized views and analyzing transactions...")
-    old_autocommit = conn.autocommit
-    try:
-        if not old_autocommit:
-            conn.commit()
-        conn.autocommit = True
-        with conn.cursor() as cur:
-            cur.execute("SELECT refresh_materialized_views();")
-            cur.execute("ANALYZE transactions;")
-            now_iso = datetime.now(timezone.utc).isoformat()
-            cur.execute(
-                """
-                INSERT INTO metadata (key, value, updated_at)
-                VALUES ('last_ingest_at', %s, NOW())
-                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-                """,
-                (now_iso,),
-            )
-            if inserted_count is not None:
-                cur.execute(
-                    """
-                    INSERT INTO metadata (key, value, updated_at)
-                    VALUES ('last_ingest_inserted', %s, NOW())
-                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-                    """,
-                    (str(inserted_count),),
-                )
-        print("  Materialized views and statistics refreshed.")
-    finally:
-        conn.autocommit = old_autocommit
+    """Rebuild all 10 mv_* summary tables, record pipeline metadata, and checkpoint."""
+    logger = configure_utc_logging()
+    logger.info("Rebuilding mv_* summary tables and recording pipeline metadata")
+    refresh_summary_tables(conn, logger)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        """
+        INSERT INTO metadata (key, value, updated_at)
+        VALUES ('last_ingest_at', ?, NOW())
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+        """,
+        [now_iso],
+    )
+    if inserted_count is not None:
+        conn.execute(
+            """
+            INSERT INTO metadata (key, value, updated_at)
+            VALUES ('last_ingest_inserted', ?, NOW())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+            """,
+            [str(inserted_count)],
+        )
+    conn.execute("CHECKPOINT")
+    logger.info("Summary tables and metadata refreshed.")
 
 
 # =============================================================================
@@ -647,9 +803,8 @@ def refresh_fx_rates(conn, start_year: int = 2005):
                 continue
             quarters_to_check.append((year, quarter))
 
-    cur = conn.cursor()
-    cur.execute("SELECT currency, year, quarter FROM fx_rates")
-    existing = {(row[0], int(row[1]), int(row[2])) for row in cur.fetchall()}
+    rows = conn.execute("SELECT currency, year, quarter FROM fx_rates").fetchall()
+    existing = {(row[0], int(row[1]), int(row[2])) for row in rows}
 
     rates_to_insert = []
 
@@ -670,23 +825,18 @@ def refresh_fx_rates(conn, start_year: int = 2005):
 
     # Insert new rates
     if rates_to_insert:
-        execute_values(
-            cur,
+        conn.executemany(
             """
-            INSERT INTO fx_rates (currency, year, quarter, rate, rate_date)
-            VALUES %s
+            INSERT INTO fx_rates (currency, year, quarter, rate, rate_date, updated_at)
+            VALUES (?, ?, ?, ?, ?, NOW())
             ON CONFLICT (currency, year, quarter)
             DO UPDATE SET rate = EXCLUDED.rate, rate_date = EXCLUDED.rate_date, updated_at = NOW()
             """,
-            rates_to_insert
+            rates_to_insert,
         )
-        conn.commit()
         print(f"  Inserted {len(rates_to_insert)} new FX rates")
     else:
-        conn.commit()
         print("  All FX rates up to date")
-
-    cur.close()
 
 
 def main():
@@ -699,11 +849,13 @@ def main():
     parser.add_argument("--prefecture", type=str, help="Prefecture code (e.g., 13 for Tokyo)")
     parser.add_argument("--quarter", type=int, choices=[1, 2, 3, 4], help="Specific quarter (1-4)")
     parser.add_argument("--refresh-fx-only", action="store_true", help="Only refresh FX rates (no API key needed)")
-    parser.add_argument("--refresh-views", action="store_true", help="Refresh materialized views and ANALYZE (no API key needed)")
+    parser.add_argument("--refresh-views", action="store_true", help="Rebuild mv_* summary tables and checkpoint (no API key needed)")
+    parser.add_argument("--db-path", default=DUCKDB_PATH, help="Target DuckDB file path (defaults to DUCKDB_PATH)")
 
     args = parser.parse_args()
+    configure_utc_logging()
 
-    conn = get_db_connection()
+    conn = get_db_connection(args.db_path)
 
     try:
         # Operations that do not need an MLIT API key
