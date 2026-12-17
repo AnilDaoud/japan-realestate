@@ -16,7 +16,8 @@ from typing import Annotated, Any, Callable, Dict, List, Literal, Optional
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 import psycopg2
 from psycopg2 import InterfaceError, OperationalError
 from psycopg2.errors import QueryCanceled, UndefinedColumn, UndefinedTable
@@ -116,21 +117,26 @@ logger.info("Rate limiting middleware enabled")
 
 @app.middleware("http")
 async def cache_control_middleware(request: Request, call_next):
-    response = await call_next(request)
+    # Resolve route_path BEFORE call_next because Starlette Mount mutates scope["root_path"].
     root_path = request.scope.get("root_path", "").rstrip("/")
-    if root_path and request.url.path == root_path:
+    raw_path = request.url.path
+    if root_path and raw_path == root_path:
         route_path = "/"
-    elif root_path and request.url.path.startswith(root_path + "/"):
-        route_path = request.url.path[len(root_path):]
+    elif root_path and raw_path.startswith(root_path + "/"):
+        route_path = raw_path[len(root_path):]
     else:
-        route_path = request.url.path
-    if (
-        request.method == "GET"
-        and response.status_code == 200
-        and route_path not in {"/health", "/docs", "/redoc", "/openapi.json"}
-        and "cache-control" not in response.headers
-    ):
-        response.headers["Cache-Control"] = "public, max-age=3600"
+        route_path = raw_path
+    response = await call_next(request)
+    if request.method in ("GET", "HEAD") and response.status_code == 200:
+        if route_path.startswith("/v2/vendor/") or route_path.startswith("/v2/assets/"):
+            response.headers["Cache-Control"] = "public, max-age=86400"
+        elif route_path == "/v2" or route_path.startswith("/v2/"):
+            response.headers["Cache-Control"] = "no-cache"
+        elif (
+            route_path not in {"/health", "/docs", "/redoc", "/openapi.json"}
+            and "cache-control" not in response.headers
+        ):
+            response.headers["Cache-Control"] = "public, max-age=3600"
     return response
 
 
@@ -1368,3 +1374,20 @@ app.include_router(
         get_building_year_range=get_building_year_range,
     )
 )
+
+
+@app.get("/v2", include_in_schema=False)
+def redirect_v2_trailing_slash(request: Request):
+    """Redirect /v2 -> /v2/ preserving proxy root_path and query string."""
+    root_path = request.scope.get("root_path", "").rstrip("/")
+    qs = f"?{request.url.query}" if request.url.query else ""
+    return RedirectResponse(url=f"{root_path}/v2/{qs}", status_code=307)
+
+
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_ASSETS_DIR = os.path.join(_BASE_DIR, "assets")
+_WEB_DIR = os.path.join(_BASE_DIR, "web")
+if os.path.isdir(_ASSETS_DIR):
+    app.mount("/v2/assets", StaticFiles(directory=_ASSETS_DIR), name="v2_assets")
+if os.path.isdir(_WEB_DIR):
+    app.mount("/v2", StaticFiles(directory=_WEB_DIR, html=True), name="v2_web")

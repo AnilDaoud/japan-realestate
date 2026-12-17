@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Japan Real Estate Analytics</title>
+  <link rel="icon" href="/japan-realestate/favicon.ico" />
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+  <div class="app-layout">
+    <aside id="sidebar" class="sidebar" aria-label="Dashboard Filters">
+      <div class="sidebar-inner" id="sidebar-root">
+        <div class="loading-state">Loading filters...</div>
+      </div>
+    </aside>
+
+    <div class="main-shell">
+      <header class="app-header">
+        <div class="header-left">
+          <button
+            id="mobile-sidebar-toggle"
+            class="icon-btn mobile-only"
+            type="button"
+            aria-label="Toggle filters sidebar"
+            aria-expanded="false"
+          >
+            ☰ Filters
+          </button>
+          <div>
+            <h1 class="app-title">🏠 Japan Real Estate Analytics</h1>
+            <p id="app-subtitle" class="app-subtitle">
+              Data source: MLIT Real Estate Information Library
+            </p>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button id="share-btn" class="btn btn-secondary" type="button">
+            🔗 Share View
+          </button>
+          <a
+            href="/japan-realestate/"
+            class="btn btn-ghost"
+            title="Switch to the classic Streamlit view"
+          >
+            Classic View ↗
+          </a>
+        </div>
+      </header>
+
+      <nav id="tab-nav" class="tab-nav" aria-label="Dashboard sections"></nav>
+
+      <section id="kpi-section" class="kpi-section" hidden>
+        <div id="kpi-strip" class="kpi-grid"></div>
+        <div id="filter-badges" class="filter-badges"></div>
+      </section>
+
+      <main id="view-root" class="view-root">
+        <div class="card loading-card">Loading dashboard...</div>
+      </main>
+
+      <footer class="app-footer">
+        <span class="footer-note">
+          このサービスは、国土交通省不動産情報ライブラリのAPI機能を使用していますが、提供情報の最新性、正確性、完全性等が保証されたものではありません。
+        </span>
+        <span class="footer-links">
+          <a
+            href="https://github.com/AnilDaoud/japan-realestate"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            ⭐ GitHub
+          </a>
+          ·
+          <a
+            href="/japan-realestate/api-docs.html"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            📖 API Docs
+          </a>
+        </span>
+      </footer>
+    </div>
+  </div>
+
+  <div id="share-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="share-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="share-modal-title">Share Filtered View</h2>
+        <button id="share-close-btn" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <p class="modal-help">
+        Copy this link to open the dashboard with your exact tab, filters, currency, and unit settings:
+      </p>
+      <div class="share-input-row">
+        <input id="share-url-input" type="text" readonly class="text-input mono" />
+        <button id="share-copy-btn" class="btn btn-primary" type="button">📋 Copy</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script src="./vendor/echarts.min.js"></script>
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>

@@ -176,7 +176,7 @@ def add_rate_limit_middleware(app: FastAPI) -> None:
             route_path = request.url.path[len(root_path):]
         else:
             route_path = request.url.path
-        if route_path == "/health":
+        if route_path == "/health" or route_path == "/v2" or route_path.startswith("/v2/"):
             return await call_next(request)
 
         client_ip = resolve_client_ip(request, trusted_networks)
