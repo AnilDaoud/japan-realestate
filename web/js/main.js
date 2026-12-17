@@ -3,8 +3,15 @@ import { disposeViewCharts, showToast } from "./components.js";
 import { escapeHtml, formatNumber, formatPct, formatPrice, getUnitLabel } from "./format.js";
 import { createSidebarController } from "./sidebar.js";
 import { clampRange, encodeShareQuery, parseUrlState, syncUrl, TAB_DEFS } from "./url_state.js";
+import { createApiMcpView } from "./views/api_mcp.js";
 import { createAreasView } from "./views/areas.js";
+import { createAuditView } from "./views/audit.js";
 import { createChartsView } from "./views/charts.js";
+import { createCohortsView } from "./views/cohorts.js";
+import { createDistrictView } from "./views/district.js";
+import { createInsightsView } from "./views/insights.js";
+import { createSnapshotView } from "./views/snapshot.js";
+import { createValuationView } from "./views/valuation.js";
 
 const state = {
   bootstrap: null,
@@ -32,11 +39,19 @@ const state = {
   hasMunicipalityData: true,
   municipalityOptions: [],
   districtOptions: [],
+  cohortType: "Building Age",
   summaryData: null,
 };
 
 const chartsView = createChartsView();
 const areasView = createAreasView();
+const snapshotView = createSnapshotView();
+const cohortsView = createCohortsView();
+const districtView = createDistrictView();
+const valuationView = createValuationView();
+const insightsView = createInsightsView();
+const apiMcpView = createApiMcpView();
+const auditView = createAuditView();
 let sidebarCtrl = null;
 
 function isFilterDrivenTab(tabId) {
@@ -332,40 +347,6 @@ async function handleSelectAreaFromMap(sel) {
   }
 }
 
-function renderPlaceholderTab(rootEl, tabId) {
-  disposeViewCharts();
-  const tabMeta = TAB_DEFS.find((t) => t.id === tabId) || { label: tabId };
-  const qs = encodeShareQuery(state);
-  rootEl.innerHTML = `
-    <div class="card">
-      <div class="card-header">
-        <div>
-          <h3 class="card-title">${escapeHtml(tabMeta.label)} — Preview Coming in Checkpoint 3</h3>
-          <p class="card-subtitle">
-            Checkpoint 2 delivers the fast Vanilla JS shell, sidebar, KPI banner, Charts, and Area Comparison maps.
-            The remaining tabs will be migrated next.
-          </p>
-        </div>
-      </div>
-      <div style="display:flex;gap:10px;flex-wrap:wrap">
-        <a class="btn btn-primary" href="/japan-realestate/${escapeHtml(qs)}">
-          Open ${escapeHtml(tabMeta.label)} in Classic View ↗
-        </a>
-        <button id="back-to-charts-btn" class="btn btn-secondary" type="button">
-          Go to 📈 Charts
-        </button>
-      </div>
-    </div>
-  `;
-  const btn = document.getElementById("back-to-charts-btn");
-  btn?.addEventListener("click", () => {
-    state.activeTab = "charts";
-    renderTabs();
-    syncUrl(state);
-    refreshKpiAndView({ skipSummaryIfCached: true });
-  });
-}
-
 async function renderActiveView({ forceFetch = false, summaryPromise = null } = {}) {
   const viewRoot = document.getElementById("view-root");
   if (!viewRoot) return;
@@ -378,8 +359,31 @@ async function renderActiveView({ forceFetch = false, summaryPromise = null } = 
       onSelectArea: handleSelectAreaFromMap,
       forceFetch,
     });
+  } else if (state.activeTab === "snapshot") {
+    await snapshotView.render({ rootEl: viewRoot, state, forceFetch });
+  } else if (state.activeTab === "cohorts") {
+    await cohortsView.render({
+      rootEl: viewRoot,
+      state,
+      onCohortTypeChange: (val) => {
+        state.cohortType = val;
+        syncUrl(state);
+      },
+      forceFetch,
+    });
+  } else if (state.activeTab === "micro") {
+    await districtView.render({ rootEl: viewRoot, state, forceFetch });
+  } else if (state.activeTab === "valuation") {
+    await valuationView.render({ rootEl: viewRoot, state });
+  } else if (state.activeTab === "insights") {
+    await insightsView.render({ rootEl: viewRoot, state, forceFetch });
+  } else if (state.activeTab === "data") {
+    await apiMcpView.render({ rootEl: viewRoot, state, forceFetch });
+  } else if (state.activeTab === "quality") {
+    await auditView.render({ rootEl: viewRoot, state, forceFetch });
   } else {
-    renderPlaceholderTab(viewRoot, state.activeTab);
+    state.activeTab = "charts";
+    await chartsView.render({ rootEl: viewRoot, state, summaryPromise, forceFetch });
   }
 }
 
@@ -565,6 +569,7 @@ async function init() {
 
     const url = parseUrlState();
     state.activeTab = url.tab;
+    state.cohortType = url.cohort || "Building Age";
     state.display.currency = url.cur;
     state.display.useTsubo = url.tsubo;
 
