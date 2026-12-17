@@ -423,15 +423,23 @@ print(f"Database: {stats['total_records']:,} transactions ({stats['earliest_year
 
 ## Data Management
 
-### DuckDB Storage & Single-Writer Locking
+### DuckDB Storage: build, validate, swap
 
-All data lives in `./data/mlit.duckdb` (bind-mounted into `/app/data/mlit.duckdb`). Because the running `japan-realestate-api` container opens `mlit.duckdb` in read-only mode, DuckDB requires stopping the API while writing updates.
+All data lives in `./data/mlit.duckdb` (bind-mounted into `/app/data/mlit.duckdb`). The running `japan-realestate-api` container opens it read-only, and the file is only ever replaced by an atomic `mv` while the API is briefly stopped.
 
-The wrapper script `./dbutils/run_monthly_ingest.sh` automates this safely:
-1. Acquires an exclusive lock on `data/.ingest.lock` via `flock`
-2. Stops `japan-realestate-api`
-3. Runs `docker compose run --rm --no-deps api python dbutils/ingest_data.py "$@"` (defaults to `--full` when no arguments are given)
-4. Restarts `japan-realestate-api` automatically on completion or signal (`INT`/`TERM`/`EXIT`)
+`./dbutils/run_monthly_ingest.sh` (default mode `--incremental`) does the whole cycle:
+
+1. **Lock** — exclusive `flock` on `data/.ingest.lock` (exit 1 if another run holds it).
+2. **Preflight** — requires free space on `data/` of at least 3× the live file size (exit 2).
+3. **Backup** — copies live `data/mlit.duckdb` to `data/backups/mlit-YYYYMMDDTHHMMSSZ.duckdb` (written as `*.partial`, then renamed). Keeps the newest **3** backups.
+4. **Build** — copies that backup to `data/mlit.build.duckdb` and runs the ingest against it (`--db-path /app/data/mlit.build.duckdb`). The API stays **up** for the whole build.
+5. **Validate** — `ingest_data.py --validate build --baseline backup` (exit 3): row count must be ≥ 98% of the baseline, every `mv_*` table present and non-empty, `metadata.last_ingest_at` newer than the baseline's, and `MAX(transaction_year)` not older.
+6. **Swap** — refuses if `mlit.build.duckdb.wal` exists, stops the API (`stop -t 10`), removes stale wal/tmp files, atomically `mv`s the build over `mlit.duckdb`, restarts the API. API downtime is normally 5–10 s.
+7. **Health gate** — polls `/health` plus the DB-backed `/stats/summary` (30 tries, 2 s apart). On failure it rolls back automatically (stop API, copy the backup over `mlit.duckdb`, start API, gate again) and exits 4; a failed rollback exits 5. If the configured `INGEST_HEALTH_URL` is itself unreachable, the rollback gate falls back to the default local endpoint so a healthy restore is not misreported as a failed rollback.
+
+Because every wrapper run builds a side file, `--refresh-views` and `--refresh-fx-only` also go through build/validate/swap. A failed run never swaps: live data stays as it was, and the run is retried next month. Incremental runs replace the last two quarters per prefecture (delete-then-insert), so MLIT revisions are applied rather than duplicated.
+
+Exit codes: `0` ok · `1` lock held · `2` preflight/backup/build failure (includes an ingest exit 3) · `3` validation failed · `4` swap health gate failed (rolled back) · `5` rollback failed.
 
 ### Getting an MLIT API Key
 
@@ -442,34 +450,81 @@ Once approved, set `MLIT_API_KEY` in your `.env` file (or environment) before ru
 ### Ingestion Commands
 
 ```bash
-# Recommended wrapper (stops API, ingests, refreshes mv_* tables, restarts API)
-./dbutils/run_monthly_ingest.sh --full
-./dbutils/run_monthly_ingest.sh --recent-years 2
-./dbutils/run_monthly_ingest.sh --incremental
+# Wrapper (defaults to --incremental); builds a side file, validates, swaps it in
+./dbutils/run_monthly_ingest.sh
+./dbutils/run_monthly_ingest.sh --incremental --lookback-quarters 3
+./dbutils/run_monthly_ingest.sh --full              # manual backfill
+./dbutils/run_monthly_ingest.sh --refresh-views
 ```
 
-Direct `dbutils/ingest_data.py` CLI flags (for local runs when the API is stopped):
+Direct `dbutils/ingest_data.py` CLI flags (in-place semantics, no build/swap — stop the API first):
 
+- `--incremental` — Replace the latest quarter(s) per prefecture + FX rate refresh + `mv_*` rebuild
+- `--lookback-quarters N` — With `--incremental`: how many quarters back to replace (default 2, min 1)
 - `--full` — Full historical import (2005–present), FX rate refresh, and `mv_*` rebuild
 - `--recent-years N` — Re-import only the most recent `N` years + FX rate refresh + `mv_*` rebuild
-- `--incremental` — Import only the latest quarter + `mv_*` rebuild
 - `--year YYYY [--prefecture CODE] [--quarter 1-4]` — Import a specific year/prefecture/quarter
 - `--refresh-fx-only` — Refresh FX rates only (no `MLIT_API_KEY` required)
 - `--refresh-views` — Rebuild `mv_*` summary tables and checkpoint (no `MLIT_API_KEY` required)
 - `--db-path PATH` — Target DuckDB file path (defaults to `DUCKDB_PATH`)
+- `--validate BUILD --baseline BACKUP` — Validate a built file against a backup (no API key needed)
+
+`dbutils/` is `COPY`'d into the image (not bind-mounted), so after **any** edit to `ingest_data.py` run:
+
+```bash
+docker compose build api
+```
 
 ### Automated Monthly Updates
 
 MLIT publishes new transaction data quarterly (late April, July, October, January) and occasionally revises historical records. Schedule `./dbutils/run_monthly_ingest.sh` via cron (note `\%` escaping in crontab):
 
 ```bash
-mkdir -p ~/japan-realestate/logs
+mkdir -p /home/anil/japan-realestate/logs
 crontab -e
 ```
 
 ```cron
-0 3 1 * * /path/to/japan-realestate/dbutils/run_monthly_ingest.sh --recent-years 2 > ~/japan-realestate/logs/ingest-$(date +\%Y\%m\%d).log 2>&1
+0 3 1 * * /home/anil/japan-realestate/dbutils/run_monthly_ingest.sh --incremental > /home/anil/japan-realestate/logs/ingest-$(date +\%Y\%m\%d).log 2>&1
 ```
+
+Every run appends one line to `logs/ingest-status.log`:
+
+```text
+2026-12-17T16:10:04Z SUCCESS status=success mode="--incremental" rc=0 duration=312s
+```
+
+Exit codes are listed in the storage section above. Run `--full` manually for backfills; the monthly cron line stays `--incremental`.
+
+#### Optional webhook alerts
+
+Set `INGEST_WEBHOOK_URL` in `.env` (or the environment) to get a POST on **both** success and failure — suitable for a dead-man's-switch such as healthchecks.io:
+
+```bash
+INGEST_WEBHOOK_URL=https://hc-ping.com/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+```
+
+Payload:
+
+```json
+{"event": "japan-realestate-ingest", "status": "success|failure", "message": "..."}
+```
+
+A failing webhook never changes the script's exit code.
+
+#### Restoring a backup
+
+With the API stopped, copy a backup over the live file:
+
+```bash
+docker compose stop api
+cp data/backups/mlit-20261217T031500Z.duckdb data/mlit.restore.duckdb
+mv -f data/mlit.restore.duckdb data/mlit.duckdb
+rm -rf data/mlit.duckdb.wal data/mlit.duckdb.tmp
+docker compose start api
+```
+
+The old `backups/backup_20260125.sql` (2 GB Postgres dump) is no longer used by this pipeline and can be deleted by the user.
 
 Verify data after ingestion:
 

@@ -8,8 +8,10 @@ Usage:
     python dbutils/ingest_data.py --full --prefecture 13
     python dbutils/ingest_data.py --recent-years 2
     python dbutils/ingest_data.py --incremental
+    python dbutils/ingest_data.py --incremental --lookback-quarters 3
     python dbutils/ingest_data.py --refresh-fx-only
     python dbutils/ingest_data.py --refresh-views
+    python dbutils/ingest_data.py --validate BUILD.duckdb --baseline BACKUP.duckdb
 """
 
 import argparse
@@ -172,6 +174,15 @@ API_KEY = os.environ.get("MLIT_API_KEY", "YOUR_API_KEY_HERE")
 
 REQUESTS_PER_SECOND = 2
 MIN_REQUEST_INTERVAL = 1.0 / REQUESTS_PER_SECOND
+
+# Count of fetch failures (network/API errors). "Not yet available" is not an error.
+FETCH_ERRORS = 0
+
+# Replace-quarter guard: skip the delete when the fetch looks suspiciously small.
+REPLACE_GUARD_MIN_EXISTING = 20
+REPLACE_GUARD_MIN_RATIO = 0.5
+REPLACE_FETCH_ATTEMPTS = 3
+REPLACE_FETCH_RETRY_SLEEP = 5
 
 PROPERTY_TYPE_MAP = {
     "Pre-owned Condominiums": 1,
@@ -562,6 +573,7 @@ def ingest_prefecture_year(
     year: int,
     quarters: Optional[List[int]] = None
 ) -> int:
+    global FETCH_ERRORS
     total_inserted = 0
 
     pref_name = next(
@@ -596,6 +608,7 @@ def ingest_prefecture_year(
                 print("0 records")
 
         except Exception as e:
+            FETCH_ERRORS += 1
             print(f"Error: {e}")
 
         time.sleep(MIN_REQUEST_INTERVAL)
@@ -626,6 +639,7 @@ def ingest_prefecture_year(
                     print("0 records")
 
             except Exception as e:
+                FETCH_ERRORS += 1
                 print(f"Error: {e}")
 
             time.sleep(MIN_REQUEST_INTERVAL)
@@ -693,30 +707,118 @@ def find_latest_available_quarter(client: MLITApiClient) -> tuple:
     return (None, None)
 
 
-def ingest_incremental(client: MLITApiClient, conn):
+def replace_prefecture_quarter(
+    client: MLITApiClient,
+    conn,
+    prefecture_code: str,
+    year: int,
+    quarter: int,
+) -> int:
+    """Fetch one (prefecture, year, quarter) slice and replace its rows wholesale.
+
+    Delete-then-insert so revised MLIT records (changed hash or stale fields) are
+    replaced rather than duplicated. Any failure here discards the whole build file,
+    so delete/insert are not wrapped in a single transaction.
+    """
+    global FETCH_ERRORS
+
+    transactions = None
+    last_error: Optional[Exception] = None
+    for attempt in range(REPLACE_FETCH_ATTEMPTS):
+        if attempt:
+            time.sleep(REPLACE_FETCH_RETRY_SLEEP)
+        try:
+            transactions = client.get_transactions(
+                year=year,
+                area=prefecture_code,
+                quarter=quarter,
+                language="en",
+            )
+            last_error = None
+            break
+        except Exception as e:  # noqa: BLE001 - retried, then counted as a fetch error
+            last_error = e
+
+    if last_error is not None:
+        FETCH_ERRORS += 1
+        print(f"Error after {REPLACE_FETCH_ATTEMPTS} attempts: {last_error}")
+        return 0
+
+    if not transactions:
+        print("not yet available" if transactions is None else "0 records")
+        return 0
+
+    records = [
+        transform_record(t, prefecture_code, year, quarter) for t in transactions
+    ]
+
+    existing = conn.execute(
+        """
+        SELECT COUNT(*) FROM transactions
+        WHERE prefecture_code = ? AND transaction_year = ? AND transaction_quarter = ?
+        """,
+        [str(prefecture_code).strip(), year, quarter],
+    ).fetchone()[0]
+
+    fetched = len(records)
+    if existing >= REPLACE_GUARD_MIN_EXISTING and fetched < existing * REPLACE_GUARD_MIN_RATIO:
+        FETCH_ERRORS += 1
+        print(
+            f"WARNING: fetched {fetched} but {existing} rows exist for "
+            f"{prefecture_code} {year} Q{quarter}; skipping delete"
+        )
+        return insert_transactions(conn, records, prefecture_code)
+
+    conn.execute(
+        """
+        DELETE FROM transactions
+        WHERE prefecture_code = ? AND transaction_year = ? AND transaction_quarter = ?
+        """,
+        [str(prefecture_code).strip(), year, quarter],
+    )
+    inserted = insert_transactions(conn, records, prefecture_code)
+    print(f"{fetched} fetched, {existing} replaced, {inserted} inserted")
+    return inserted
+
+
+def ingest_incremental(client: MLITApiClient, conn, lookback: int = 2):
     print("Finding latest available quarter...")
     year, quarter = find_latest_available_quarter(client)
 
     if year is None:
-        print("No recent data available. Try again later.")
-        return
+        print("WARNING: No recent data available. Refreshing summaries only.")
+        refresh_fx_rates(conn)
+        return 0
 
-    print(f"\nIncremental update: {year} Q{quarter}")
+    lookback = max(1, int(lookback))
+    targets = []
+    cur_year, cur_quarter = year, quarter
+    for _ in range(lookback):
+        targets.append((cur_year, cur_quarter))
+        cur_quarter -= 1
+        if cur_quarter == 0:
+            cur_quarter = 4
+            cur_year -= 1
+
+    print(
+        "\nIncremental update (replace-quarter): "
+        + ", ".join(f"{y} Q{q}" for y, q in targets)
+    )
 
     prefectures = sorted(set(PREFECTURE_CODES.values()))
     total = 0
 
-    for prefecture_code in prefectures:
-        pref_name = next(
-            (k for k, v in PREFECTURE_CODES.items() if v == prefecture_code and k.isascii()),
-            prefecture_code
-        )
-        print(f"\n{pref_name}:", end=" ")
-
-        inserted = ingest_prefecture_year(
-            client, conn, prefecture_code, year, quarters=[quarter]
-        )
-        total += inserted
+    for target_year, target_quarter in targets:
+        print(f"\n== {target_year} Q{target_quarter} ==")
+        for prefecture_code in prefectures:
+            pref_name = next(
+                (k for k, v in PREFECTURE_CODES.items() if v == prefecture_code and k.isascii()),
+                prefecture_code
+            )
+            print(f"{pref_name}:", end=" ")
+            total += replace_prefecture_quarter(
+                client, conn, prefecture_code, target_year, target_quarter
+            )
 
     print(f"\n\nTotal inserted: {total:,}")
 
@@ -839,21 +941,156 @@ def refresh_fx_rates(conn, start_year: int = 2005):
         print("  All FX rates up to date")
 
 
+def _read_only_conn(path: str):
+    conn = duckdb.connect(str(path), read_only=True)
+    conn.execute(f"SET memory_limit = '{DUCKDB_INGEST_MEMORY_LIMIT}'")
+    conn.execute(f"SET threads = {DUCKDB_INGEST_THREADS}")
+    return conn
+
+
+def _scalar(conn, sql: str, params: Optional[list] = None):
+    row = conn.execute(sql, params) if params else conn.execute(sql)
+    return row.fetchone()[0]
+
+
+def validate_build(build_path: str, baseline_path: str) -> int:
+    """Compare a freshly built DuckDB file against its backup baseline.
+
+    Returns 0 on success or 4 on failure (printing ``VALIDATE FAIL: reason``).
+    """
+    build_file = Path(build_path)
+    baseline_file = Path(baseline_path)
+    for path in (build_file, baseline_file):
+        if not path.exists():
+            print(f"VALIDATE FAIL: missing file {path}")
+            return 4
+
+    build = _read_only_conn(str(build_file))
+    baseline = _read_only_conn(str(baseline_file))
+    try:
+        try:
+            build_rows = int(_scalar(build, "SELECT COUNT(*) FROM transactions"))
+            base_rows = int(_scalar(baseline, "SELECT COUNT(*) FROM transactions"))
+        except Exception as e:  # noqa: BLE001 - any read failure is a validation failure
+            print(f"VALIDATE FAIL: cannot count transactions: {e}")
+            return 4
+
+        if build_rows <= 0:
+            print(f"VALIDATE FAIL: build has no transactions (baseline {base_rows})")
+            return 4
+        if base_rows > 0 and build_rows < base_rows * 0.98:
+            print(
+                f"VALIDATE FAIL: build has {build_rows} transactions, "
+                f"below 98% of baseline {base_rows}"
+            )
+            return 4
+
+        try:
+            mv_tables = [
+                row[0]
+                for row in baseline.execute(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_name LIKE 'mv\\_%' ESCAPE '\\'"
+                ).fetchall()
+            ]
+        except Exception as e:  # noqa: BLE001
+            print(f"VALIDATE FAIL: cannot list baseline mv_* tables: {e}")
+            return 4
+
+        for table in mv_tables:
+            try:
+                count = int(_scalar(build, f'SELECT COUNT(*) FROM "{table}"'))
+            except Exception as e:  # noqa: BLE001
+                print(f"VALIDATE FAIL: mv table {table} missing/unreadable in build: {e}")
+                return 4
+            if count <= 0:
+                print(f"VALIDATE FAIL: mv table {table} is empty in build")
+                return 4
+
+        def _last_ingest(conn) -> Optional[str]:
+            try:
+                rows = conn.execute(
+                    "SELECT value FROM metadata WHERE key = 'last_ingest_at'"
+                ).fetchall()
+            except Exception:  # noqa: BLE001 - missing metadata table means no stamp
+                return None
+            return rows[0][0] if rows else None
+
+        build_stamp = _last_ingest(build)
+        base_stamp = _last_ingest(baseline)
+        if os.environ.get("INGEST_VALIDATE_SKIP_FRESHNESS") == "1":
+            # Used by the wrapper for --refresh-fx-only, which intentionally does
+            # not restamp metadata.last_ingest_at.
+            print("VALIDATE note: skipping last_ingest_at freshness check")
+        elif build_stamp is None:
+            print("VALIDATE FAIL: build metadata.last_ingest_at is missing")
+            return 4
+        elif base_stamp is not None and build_stamp <= base_stamp:
+            print(
+                f"VALIDATE FAIL: build last_ingest_at {build_stamp} is not newer "
+                f"than baseline {base_stamp}"
+            )
+            return 4
+
+        try:
+            build_max_year = _scalar(build, "SELECT MAX(transaction_year) FROM transactions")
+            base_max_year = _scalar(baseline, "SELECT MAX(transaction_year) FROM transactions")
+        except Exception as e:  # noqa: BLE001
+            print(f"VALIDATE FAIL: cannot read max(transaction_year): {e}")
+            return 4
+        if base_max_year is not None:
+            if build_max_year is None or int(build_max_year) < int(base_max_year):
+                print(
+                    f"VALIDATE FAIL: build max year {build_max_year} is older "
+                    f"than baseline {base_max_year}"
+                )
+                return 4
+
+        print(f"VALIDATE ok rows={build_rows} baseline={base_rows}")
+        return 0
+    finally:
+        try:
+            build.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            baseline.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def main():
     parser = argparse.ArgumentParser(description="MLIT Data Ingestion Pipeline")
 
     parser.add_argument("--full", action="store_true", help="Full historical import (2005-present)")
     parser.add_argument("--recent-years", type=int, help="Import only the most recent N years (faster monthly cron)")
-    parser.add_argument("--incremental", action="store_true", help="Import only latest quarter")
+    parser.add_argument("--incremental", action="store_true", help="Replace-quarter update for the latest N quarters (default N=2)")
+    parser.add_argument(
+        "--lookback-quarters",
+        type=int,
+        default=2,
+        help="With --incremental: how many quarters back to replace (default 2, min 1)",
+    )
     parser.add_argument("--year", type=int, help="Specific year to import")
     parser.add_argument("--prefecture", type=str, help="Prefecture code (e.g., 13 for Tokyo)")
     parser.add_argument("--quarter", type=int, choices=[1, 2, 3, 4], help="Specific quarter (1-4)")
     parser.add_argument("--refresh-fx-only", action="store_true", help="Only refresh FX rates (no API key needed)")
     parser.add_argument("--refresh-views", action="store_true", help="Rebuild mv_* summary tables and checkpoint (no API key needed)")
     parser.add_argument("--db-path", default=DUCKDB_PATH, help="Target DuckDB file path (defaults to DUCKDB_PATH)")
+    parser.add_argument("--validate", metavar="BUILD_PATH", help="Validate a built DuckDB file against --baseline, then exit")
+    parser.add_argument("--baseline", metavar="BACKUP_PATH", help="Baseline DuckDB backup for --validate")
 
     args = parser.parse_args()
     configure_utc_logging()
+
+    # Validation mode never opens the build for writing and needs no schema setup.
+    if args.validate:
+        if not args.baseline:
+            parser.error("--validate requires --baseline")
+        sys.exit(validate_build(args.validate, args.baseline))
+
+    if args.lookback_quarters < 1:
+        parser.error("--lookback-quarters must be >= 1")
 
     conn = get_db_connection(args.db_path)
 
@@ -895,7 +1132,7 @@ def main():
             refresh_views_and_metadata(conn, total)
 
         elif args.incremental:
-            total = ingest_incremental(client, conn)
+            total = ingest_incremental(client, conn, lookback=args.lookback_quarters)
             refresh_views_and_metadata(conn, total)
 
         elif args.year:
@@ -912,13 +1149,19 @@ def main():
         else:
             parser.print_help()
             print("\nExamples:")
-            print("  python ingest_data.py --full                      # Full import")
+            print("  python ingest_data.py --incremental               # Replace the last 2 quarters (default)")
+            print("  python ingest_data.py --incremental --lookback-quarters 4")
+            print("  python ingest_data.py --full                      # Full import (backfill)")
             print("  python ingest_data.py --recent-years 2            # Recent 2 years")
             print("  python ingest_data.py --year 2023                 # Single year")
             print("  python ingest_data.py --year 2023 --prefecture 13 # Tokyo 2023")
-            print("  python ingest_data.py --incremental               # Latest quarter")
             print("  python ingest_data.py --refresh-fx-only           # Refresh FX rates only")
             print("  python ingest_data.py --refresh-views             # Refresh MVs only")
+            print("  python ingest_data.py --validate B.duckdb --baseline BACKUP.duckdb")
+
+        if FETCH_ERRORS:
+            print(f"ERROR: {FETCH_ERRORS} fetch error(s) during ingestion")
+            sys.exit(3)
 
     finally:
         conn.close()
