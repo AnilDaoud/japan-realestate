@@ -18,15 +18,11 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-import psycopg2
-from psycopg2 import InterfaceError, OperationalError
-from psycopg2.errors import QueryCanceled, UndefinedColumn, UndefinedTable
-from psycopg2.extras import RealDictCursor
-from psycopg2.pool import ThreadedConnectionPool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from api_security import add_rate_limit_middleware, logger
 from dashboard_api import create_dashboard_router
+from db import SCHEMA_ERRORS, QueryTimeoutError, close_connection, execute_query, get_connection
 from mcp_server import TOOLS, handle_jsonrpc_message
 from snapshot_utils import (
     CONDO_PROPERTY_TYPE,
@@ -43,51 +39,15 @@ from snapshot_utils import (
 )
 
 # =============================================================================
-# CONFIG & CONNECTION POOL
+# LIFESPAN
 # =============================================================================
-
-DATABASE_URL = os.environ.get(
-    "DATABASE_URL",
-    "postgresql://localhost/mlit_realestate",
-)
-STATEMENT_TIMEOUT_MS = int(os.environ.get("DB_STATEMENT_TIMEOUT_MS", "15000"))
-
-_pool_lock = threading.Lock()
-_db_pool: Optional[ThreadedConnectionPool] = None
-
-
-def _get_pool() -> ThreadedConnectionPool:
-    """Lazily initialize and return the thread-safe PostgreSQL connection pool."""
-    global _db_pool
-    if _db_pool is None:
-        with _pool_lock:
-            if _db_pool is None:
-                _db_pool = ThreadedConnectionPool(
-                    minconn=1,
-                    maxconn=10,
-                    dsn=DATABASE_URL,
-                    options=f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
-                )
-    return _db_pool
-
-
-def _close_pool() -> None:
-    global _db_pool
-    with _pool_lock:
-        if _db_pool is not None:
-            try:
-                _db_pool.closeall()
-            except Exception:
-                logger.exception("Error closing DB pool")
-            _db_pool = None
-
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # Pool is created lazily on first DB access so unit tests that monkeypatch
-    # run_query never attempt to open a real Postgres connection at startup.
+    # Connection is opened lazily on first DB access so unit tests that monkeypatch
+    # run_query never attempt to open a real DuckDB file at startup.
     yield
-    _close_pool()
+    close_connection()
 
 
 app = FastAPI(
@@ -272,7 +232,7 @@ def build_filter_conditions(
         return f"{table_alias}{name}"
 
     if prefecture_code:
-        conditions.append(f"{col('prefecture_code')} = %s")
+        conditions.append(f"{col('prefecture_code')} = ?")
         params.append(prefecture_code)
 
     for value, column in (
@@ -285,7 +245,7 @@ def build_filter_conditions(
         valid_values = get_property_types() if (column == "property_type_raw" and value) else None
         parsed = parse_csv_values(value, valid_values)
         if parsed:
-            placeholders = ",".join(["%s"] * len(parsed))
+            placeholders = ",".join(["?"] * len(parsed))
             conditions.append(f"{col(column)} IN ({placeholders})")
             params.extend(parsed)
 
@@ -302,7 +262,7 @@ def build_filter_conditions(
         (unit_price_max, "unit_price", "<="),
     ):
         if value is not None:
-            conditions.append(f"{col(column)} {operator} %s")
+            conditions.append(f"{col(column)} {operator} ?")
             params.append(value)
 
     return conditions, params
@@ -317,8 +277,8 @@ def build_where_clause(conditions: List[str]) -> str:
 # =============================================================================
 
 def get_db_connection():
-    """Create a standalone database connection (prefer run_query for pooled access)."""
-    return psycopg2.connect(DATABASE_URL)
+    """Return a read-only DuckDB cursor (prefer run_query for timed execution)."""
+    return get_connection().cursor()
 
 
 def run_query(
@@ -326,41 +286,22 @@ def run_query(
     params: tuple = (),
     reraise_schema_errors: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Execute a query using the connection pool and return results as list of dicts."""
-    pool = _get_pool()
-    for attempt in range(2):
-        conn = None
-        broken = False
-        try:
-            conn = pool.getconn()
-            conn.autocommit = True
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute(query, params)
-                return [dict(row) for row in cur.fetchall()]
-        except QueryCanceled:
-            logger.exception("Database query timed out")
-            raise HTTPException(status_code=504, detail="Query timed out")
-        except (OperationalError, InterfaceError):
-            broken = True
-            if attempt == 0:
-                logger.warning("Stale DB connection encountered; retrying once")
-                continue
-            logger.exception("Database connection failed after retry")
-            raise HTTPException(status_code=500, detail="Database error")
-        except (UndefinedTable, UndefinedColumn):
-            if reraise_schema_errors:
-                raise
-            logger.exception("Database schema error")
-            raise HTTPException(status_code=500, detail="Database error")
-        except HTTPException:
+    """Execute a query via DuckDB and return results as list of dicts."""
+    try:
+        return execute_query(query, params)
+    except QueryTimeoutError:
+        logger.exception("Database query timed out")
+        raise HTTPException(status_code=504, detail="Query timed out")
+    except SCHEMA_ERRORS:
+        if reraise_schema_errors:
             raise
-        except Exception:
-            logger.exception("Database query failed")
-            raise HTTPException(status_code=500, detail="Database error")
-        finally:
-            if conn is not None:
-                pool.putconn(conn, close=broken)
-    raise HTTPException(status_code=500, detail="Database error")
+        logger.exception("Database schema error")
+        raise HTTPException(status_code=500, detail="Database error")
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Database query failed")
+        raise HTTPException(status_code=500, detail="Database error")
 
 
 # =============================================================================
@@ -391,7 +332,7 @@ def get_municipalities(prefecture_code: str):
                    COALESCE(name_en, name_ja) as municipality_name,
                    prefecture_code
             FROM municipalities
-            WHERE prefecture_code = %s
+            WHERE prefecture_code = ?
             ORDER BY municipality_name
             """,
             (prefecture_code,),
@@ -411,7 +352,7 @@ def get_districts(municipality_codes: str):
     cache_key = f"districts:{','.join(codes)}"
 
     def _load():
-        placeholders = ",".join(["%s"] * len(codes))
+        placeholders = ",".join(["?"] * len(codes))
         try:
             return run_query(
                 f"""
@@ -426,7 +367,7 @@ def get_districts(municipality_codes: str):
                 codes,
                 reraise_schema_errors=True,
             )
-        except (UndefinedTable, UndefinedColumn):
+        except SCHEMA_ERRORS:
             logger.warning("mv_district_options unavailable; falling back to transactions")
         query = f"""
         SELECT DISTINCT t.district_name as district_name,
@@ -448,7 +389,7 @@ def _get_filter_option_values(filter_type: str, fallback_column: str) -> List[st
     def _load():
         try:
             rows = run_query(
-                "SELECT name FROM mv_filter_options WHERE filter_type = %s AND name IS NOT NULL AND name != '' ORDER BY name",
+                "SELECT name FROM mv_filter_options WHERE filter_type = ? AND name IS NOT NULL AND name != '' ORDER BY name",
                 (filter_type,),
             )
             if rows:
@@ -647,7 +588,7 @@ def get_transactions(
     FROM transactions
     {where_clause}
     ORDER BY transaction_year DESC, transaction_quarter DESC, id DESC
-    LIMIT %s OFFSET %s
+    LIMIT ? OFFSET ?
     """
     params.extend([limit, offset])
 
@@ -702,18 +643,18 @@ def get_price_trends(
     ):
         munis = parse_csv_values(municipality_codes)
         props = parse_csv_values(property_types, get_property_types()) if property_types else None
-        mv_conds: List[str] = ["prefecture_code = %s"]
+        mv_conds: List[str] = ["prefecture_code = ?"]
         mv_params: List[Any] = [prefecture_code]
         if year_min is not None:
-            mv_conds.append("transaction_year >= %s")
+            mv_conds.append("transaction_year >= ?")
             mv_params.append(year_min)
         if year_max is not None:
-            mv_conds.append("transaction_year <= %s")
+            mv_conds.append("transaction_year <= ?")
             mv_params.append(year_max)
 
         try:
             if munis and len(munis) == 1 and props and len(props) == 1:
-                mv_conds.extend(["municipality_code = %s", "property_type_raw = %s"])
+                mv_conds.extend(["municipality_code = ?", "property_type_raw = ?"])
                 mv_params.extend([munis[0], props[0]])
                 return run_query(
                     f"""
@@ -736,7 +677,7 @@ def get_price_trends(
                 if not props:
                     mv_conds.append("is_all_types = TRUE")
                 else:
-                    mv_conds.extend(["is_all_types = FALSE", "property_type_raw = %s"])
+                    mv_conds.extend(["is_all_types = FALSE", "property_type_raw = ?"])
                     mv_params.append(props[0])
                 return run_query(
                     f"""
@@ -755,7 +696,7 @@ def get_price_trends(
                     tuple(mv_params),
                     reraise_schema_errors=True,
                 )
-        except (UndefinedTable, UndefinedColumn):
+        except SCHEMA_ERRORS:
             logger.warning("MV fast path unavailable in /price-trends; falling back to transactions")
 
     conditions, params = build_filter_conditions(
@@ -919,7 +860,7 @@ def get_price_by_district(
     {where_clause}
     GROUP BY t.district_name, COALESCE(m.name_en, m.name_ja)
     ORDER BY median_price DESC NULLS LAST
-    LIMIT %s
+    LIMIT ?
     """
     params.append(limit)
 
@@ -1045,10 +986,10 @@ def get_valuation(
     min_year = max_year - 3
 
     conditions = [
-        "t.municipality_code = %s",
-        "t.property_type_raw = %s",
-        "t.transaction_year >= %s",
-        "t.area_m2 BETWEEN %s AND %s",
+        "t.municipality_code = ?",
+        "t.property_type_raw = ?",
+        "t.transaction_year >= ?",
+        "t.area_m2 BETWEEN ? AND ?",
         *quality_conditions("t."),
     ]
     params: List[Any] = [code, property_type, min_year, area_m2 * 0.7, area_m2 * 1.3]
@@ -1056,15 +997,15 @@ def get_valuation(
     if building_year is not None:
         age = max_year - building_year
         conditions.append("t.building_year IS NOT NULL")
-        conditions.append("(t.transaction_year - t.building_year) BETWEEN %s AND %s")
+        conditions.append("(t.transaction_year - t.building_year) BETWEEN ? AND ?")
         params.extend([max(0, age - 10), age + 10])
 
     if floor_plan:
-        conditions.append("t.floor_plan = %s")
+        conditions.append("t.floor_plan = ?")
         params.append(floor_plan.strip())
 
     if district_name:
-        conditions.append("t.district_name ILIKE %s")
+        conditions.append("t.district_name ILIKE ?")
         params.append(f"%{district_name.strip()}%")
 
     where_sql = " WHERE " + " AND ".join(conditions)
@@ -1073,7 +1014,7 @@ def get_valuation(
     WITH stats AS (
         SELECT
             COUNT(*) as comparable_count,
-            PERCENTILE_CONT(ARRAY[0.25, 0.5, 0.75]) WITHIN GROUP (ORDER BY t.unit_price) as up
+            quantile_cont(t.unit_price, [0.25, 0.5, 0.75]) as up
         FROM transactions t
         {where_sql}
     )

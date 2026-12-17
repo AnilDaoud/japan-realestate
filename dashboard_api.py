@@ -12,12 +12,12 @@ import math
 import re
 import threading
 import time
-from typing import Annotated, Any, Callable, Dict, Iterable, List, Literal, Optional, Tuple
+from typing import Annotated, Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple
 
 from fastapi import APIRouter, HTTPException, Query, Response
-from psycopg2.errors import UndefinedColumn, UndefinedTable
 
 from api_security import logger
+from db import SCHEMA_ERRORS
 from snapshot_utils import CONDO_PROPERTY_TYPE
 
 QualityFilter = Literal["exclude_critical", "include_all", "only_suspicious"]
@@ -331,6 +331,11 @@ def _quality_clause_sql(quality_filter: QualityFilter, table_alias: str = "t.") 
     return ""
 
 
+def _in_placeholders(values: Sequence[Any]) -> str:
+    """Return comma-separated '?' placeholders matching a non-empty parameter sequence."""
+    return ",".join(["?"] * len(values))
+
+
 def _location_clause_sql(
     prefecture_code: Optional[str],
     municipality_codes: Optional[List[str]],
@@ -339,11 +344,11 @@ def _location_clause_sql(
     params: List[Any] = []
     clause = ""
     if prefecture_code:
-        clause += f" AND {table_alias}prefecture_code = %s"
+        clause += f" AND {table_alias}prefecture_code = ?"
         params.append(prefecture_code)
         if municipality_codes:
-            clause += f" AND {table_alias}municipality_code = ANY(%s::bpchar[])"
-            params.append(list(municipality_codes))
+            clause += f" AND {table_alias}municipality_code IN ({_in_placeholders(municipality_codes)})"
+            params.extend(municipality_codes)
     return clause, params
 
 
@@ -385,44 +390,48 @@ def _build_where_conditions(
     params: List[Any] = []
 
     if "prefecture_code" not in excluded and filters.get("prefecture_code"):
-        conditions.append(f"{col('prefecture_code')} = %s")
+        conditions.append(f"{col('prefecture_code')} = ?")
         params.append(filters["prefecture_code"])
 
     if "municipality_codes" not in excluded:
         munis = filters.get("municipality_codes") or []
         if munis:
-            conditions.append(f"{col('municipality_code')} = ANY(%s::bpchar[])")
-            params.append(list(munis))
+            conditions.append(f"{col('municipality_code')} IN ({_in_placeholders(munis)})")
+            params.extend(munis)
         elif filters.get("no_municipality_data"):
             conditions.append(f"{col('municipality_code')} IS NULL")
 
     if "districts" not in excluded and filters.get("districts"):
-        conditions.append(f"{col('district_name')} = ANY(%s)")
-        params.append(list(filters["districts"]))
+        vals = filters["districts"]
+        conditions.append(f"{col('district_name')} IN ({_in_placeholders(vals)})")
+        params.extend(vals)
 
     if "property_types" not in excluded and filters.get("property_types"):
-        conditions.append(f"{col('property_type_raw')} = ANY(%s)")
-        params.append(list(filters["property_types"]))
+        vals = filters["property_types"]
+        conditions.append(f"{col('property_type_raw')} IN ({_in_placeholders(vals)})")
+        params.extend(vals)
 
     if "structures" not in excluded and filters.get("structures"):
-        conditions.append(f"{col('structure')} = ANY(%s)")
-        params.append(list(filters["structures"]))
+        vals = filters["structures"]
+        conditions.append(f"{col('structure')} IN ({_in_placeholders(vals)})")
+        params.extend(vals)
 
     if "floor_plans" not in excluded and filters.get("floor_plans"):
-        conditions.append(f"{col('floor_plan')} = ANY(%s)")
-        params.append(list(filters["floor_plans"]))
+        vals = filters["floor_plans"]
+        conditions.append(f"{col('floor_plan')} IN ({_in_placeholders(vals)})")
+        params.extend(vals)
 
     if "year_range" not in excluded:
         yr_min = filters.get("year_min")
         yr_max = filters.get("year_max")
         if yr_min is not None and yr_max is not None:
-            conditions.append(f"{col('transaction_year')} BETWEEN %s AND %s")
+            conditions.append(f"{col('transaction_year')} BETWEEN ? AND ?")
             params.extend([int(yr_min), int(yr_max)])
         elif yr_min is not None:
-            conditions.append(f"{col('transaction_year')} >= %s")
+            conditions.append(f"{col('transaction_year')} >= ?")
             params.append(int(yr_min))
         elif yr_max is not None:
-            conditions.append(f"{col('transaction_year')} <= %s")
+            conditions.append(f"{col('transaction_year')} <= ?")
             params.append(int(yr_max))
 
     for col_name, lo_key, hi_key in (
@@ -434,13 +443,13 @@ def _build_where_conditions(
         lo = filters.get(lo_key)
         hi = filters.get(hi_key)
         if lo is not None and hi is not None:
-            conditions.append(f"{col(col_name)} BETWEEN %s AND %s")
+            conditions.append(f"{col(col_name)} BETWEEN ? AND ?")
             params.extend([lo, hi])
         elif lo is not None:
-            conditions.append(f"{col(col_name)} >= %s")
+            conditions.append(f"{col(col_name)} >= ?")
             params.append(lo)
         elif hi is not None:
-            conditions.append(f"{col(col_name)} <= %s")
+            conditions.append(f"{col(col_name)} <= ?")
             params.append(hi)
 
     if "quality_filter" not in excluded:
@@ -625,7 +634,7 @@ def create_dashboard_router(
                             SELECT transaction_year, transaction_quarter
                             FROM mv_prefecture_trends
                             WHERE is_all_types = TRUE
-                              AND transaction_year BETWEEN %s AND %s
+                              AND transaction_year BETWEEN ? AND ?
                             ORDER BY transaction_year DESC, transaction_quarter DESC
                             LIMIT 1
                             """,
@@ -638,8 +647,8 @@ def create_dashboard_router(
                             SELECT transaction_year, transaction_quarter
                             FROM mv_prefecture_trends
                             WHERE is_all_types = FALSE
-                              AND property_type_raw = %s
-                              AND transaction_year BETWEEN %s AND %s
+                              AND property_type_raw = ?
+                              AND transaction_year BETWEEN ? AND ?
                             ORDER BY transaction_year DESC, transaction_quarter DESC
                             LIMIT 1
                             """,
@@ -651,11 +660,11 @@ def create_dashboard_router(
                         """
                         SELECT transaction_year, transaction_quarter
                         FROM mv_price_trends
-                        WHERE prefecture_code = %s
-                          AND municipality_code = %s
-                          AND property_type_raw = %s
+                        WHERE prefecture_code = ?
+                          AND municipality_code = ?
+                          AND property_type_raw = ?
                           AND property_type_key IS NOT NULL
-                          AND transaction_year BETWEEN %s AND %s
+                          AND transaction_year BETWEEN ? AND ?
                         ORDER BY transaction_year DESC, transaction_quarter DESC
                         LIMIT 1
                         """,
@@ -667,11 +676,11 @@ def create_dashboard_router(
                         """
                         SELECT transaction_year, transaction_quarter
                         FROM mv_price_trends
-                        WHERE prefecture_code = %s
+                        WHERE prefecture_code = ?
                           AND municipality_code IS NULL
-                          AND property_type_raw = %s
+                          AND property_type_raw = ?
                           AND property_type_key IS NOT NULL
-                          AND transaction_year BETWEEN %s AND %s
+                          AND transaction_year BETWEEN ? AND ?
                         ORDER BY transaction_year DESC, transaction_quarter DESC
                         LIMIT 1
                         """,
@@ -684,9 +693,9 @@ def create_dashboard_router(
                             """
                             SELECT transaction_year, transaction_quarter
                             FROM mv_prefecture_trends
-                            WHERE prefecture_code = %s
+                            WHERE prefecture_code = ?
                               AND is_all_types = TRUE
-                              AND transaction_year BETWEEN %s AND %s
+                              AND transaction_year BETWEEN ? AND ?
                             ORDER BY transaction_year DESC, transaction_quarter DESC
                             LIMIT 1
                             """,
@@ -698,10 +707,10 @@ def create_dashboard_router(
                             """
                             SELECT transaction_year, transaction_quarter
                             FROM mv_prefecture_trends
-                            WHERE prefecture_code = %s
+                            WHERE prefecture_code = ?
                               AND is_all_types = FALSE
-                              AND property_type_raw = %s
-                              AND transaction_year BETWEEN %s AND %s
+                              AND property_type_raw = ?
+                              AND transaction_year BETWEEN ? AND ?
                             ORDER BY transaction_year DESC, transaction_quarter DESC
                             LIMIT 1
                             """,
@@ -713,7 +722,7 @@ def create_dashboard_router(
                     if not mv_rows:
                         return None, None
                     return int(mv_rows[0]["transaction_year"]), int(mv_rows[0]["transaction_quarter"])
-            except (UndefinedTable, UndefinedColumn):
+            except SCHEMA_ERRORS:
                 logger.warning("MV fast path unavailable in _resolve_latest_quarter; falling back to transactions")
 
         conditions, params = _build_where_conditions(filters, table_alias="t.", exclude=exclude)
@@ -744,7 +753,7 @@ def create_dashboard_router(
                 """,
                 reraise_schema_errors=True,
             )
-        except (UndefinedTable, UndefinedColumn):
+        except SCHEMA_ERRORS:
             logger.warning("mv_quarterly_counts unavailable; falling back to transactions")
         if not rows:
             rows = run_query(
@@ -790,7 +799,7 @@ def create_dashboard_router(
         try:
             rows = run_query("SELECT key, value FROM metadata", reraise_schema_errors=True)
             return {str(r["key"]): str(r["value"]) for r in rows if r.get("key") is not None}
-        except (UndefinedTable, UndefinedColumn):
+        except SCHEMA_ERRORS:
             return {}
 
     # -------------------------------------------------------------------------
@@ -819,7 +828,7 @@ def create_dashboard_router(
                     """,
                     reraise_schema_errors=True,
                 )
-            except (UndefinedTable, UndefinedColumn):
+            except SCHEMA_ERRORS:
                 logger.warning("mv_filter_options unavailable; falling back to prefectures")
             if not pref_rows:
                 pref_rows = run_query(
@@ -871,19 +880,19 @@ def create_dashboard_router(
                     """
                     SELECT municipality_code AS code, name
                     FROM mv_municipality_options
-                    WHERE prefecture_code = %s
+                    WHERE prefecture_code = ?
                     ORDER BY name
                     """,
                     (pref,),
                     reraise_schema_errors=True,
                 )
-            except (UndefinedTable, UndefinedColumn):
+            except SCHEMA_ERRORS:
                 logger.warning("mv_municipality_options unavailable; falling back to municipalities")
                 rows = run_query(
                     """
                     SELECT DISTINCT m.code, COALESCE(m.name_en, m.name_ja) as name
                     FROM municipalities m
-                    WHERE m.prefecture_code = %s
+                    WHERE m.prefecture_code = ?
                       AND EXISTS (SELECT 1 FROM transactions t WHERE t.municipality_code = m.code)
                     ORDER BY name
                     """,
@@ -914,31 +923,32 @@ def create_dashboard_router(
 
             def _load_munis():
                 muni_list = list(sorted_munis)
+                muni_ph = _in_placeholders(muni_list)
                 try:
                     rows = run_query(
-                        """
+                        f"""
                         SELECT district_name, SUM(tx_count)::BIGINT AS tx_count
                         FROM mv_district_options
-                        WHERE municipality_code = ANY(%s::bpchar[])
+                        WHERE municipality_code IN ({muni_ph})
                         GROUP BY district_name
                         ORDER BY district_name
                         """,
-                        (muni_list,),
+                        tuple(muni_list),
                         reraise_schema_errors=True,
                     )
-                except (UndefinedTable, UndefinedColumn):
+                except SCHEMA_ERRORS:
                     logger.warning("mv_district_options unavailable; falling back to transactions")
                     rows = run_query(
-                        """
+                        f"""
                         SELECT district_name, COUNT(*) as tx_count
                         FROM transactions
-                        WHERE municipality_code = ANY(%s::bpchar[])
+                        WHERE municipality_code IN ({muni_ph})
                           AND district_name IS NOT NULL
                           AND district_name != ''
                         GROUP BY district_name
                         ORDER BY district_name
                         """,
-                        (muni_list,),
+                        tuple(muni_list),
                     )
                 return {
                     "districts": [
@@ -962,8 +972,8 @@ def create_dashboard_router(
                     """
                     SELECT district_name, SUM(tx_count)::BIGINT AS tx_count
                     FROM mv_district_options
-                    WHERE prefecture_code = %s
-                      AND district_name ILIKE %s ESCAPE '\\'
+                    WHERE prefecture_code = ?
+                      AND district_name ILIKE ? ESCAPE '\\'
                     GROUP BY district_name
                     ORDER BY tx_count DESC
                     LIMIT 50
@@ -971,16 +981,16 @@ def create_dashboard_router(
                     (pref, like_pattern),
                     reraise_schema_errors=True,
                 )
-            except (UndefinedTable, UndefinedColumn):
+            except SCHEMA_ERRORS:
                 logger.warning("mv_district_options unavailable; falling back to transactions")
                 rows = run_query(
                     """
                     SELECT district_name, COUNT(*) as tx_count
                     FROM transactions
-                    WHERE prefecture_code = %s
+                    WHERE prefecture_code = ?
                       AND district_name IS NOT NULL
                       AND district_name != ''
-                      AND district_name ILIKE %s ESCAPE '\\'
+                      AND district_name ILIKE ? ESCAPE '\\'
                     GROUP BY district_name
                     ORDER BY tx_count DESC
                     LIMIT 50
@@ -1003,7 +1013,7 @@ def create_dashboard_router(
                         """
                         SELECT district_name, tx_count
                         FROM mv_district_options
-                        WHERE prefecture_code = %s
+                        WHERE prefecture_code = ?
                           AND municipality_code IS NULL
                         ORDER BY district_name
                         LIMIT 500
@@ -1011,13 +1021,13 @@ def create_dashboard_router(
                         (pref,),
                         reraise_schema_errors=True,
                     )
-                except (UndefinedTable, UndefinedColumn):
+                except SCHEMA_ERRORS:
                     logger.warning("mv_district_options unavailable; falling back to transactions")
                     rows = run_query(
                         """
                         SELECT district_name, COUNT(*) as tx_count
                         FROM transactions
-                        WHERE prefecture_code = %s
+                        WHERE prefecture_code = ?
                           AND municipality_code IS NULL
                           AND district_name IS NOT NULL
                           AND district_name != ''
@@ -1129,7 +1139,7 @@ def create_dashboard_router(
             filters, table_alias="t.", exclude=("year_range",)
         )
         no_yr_conds.append("t.transaction_quarter IS NOT NULL")
-        no_yr_conds.append("t.transaction_year BETWEEN %s AND %s")
+        no_yr_conds.append("t.transaction_year BETWEEN ? AND ?")
         no_yr_params.extend([min_yr, latest_year])
 
         q_expr = "(t.transaction_year * 4 + t.transaction_quarter - 1)"
@@ -1137,9 +1147,9 @@ def create_dashboard_router(
             f"""
             SELECT
                 PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                    FILTER (WHERE {q_expr} BETWEEN %s AND %s) as cur_median,
+                    FILTER (WHERE {q_expr} BETWEEN ? AND ?) as cur_median,
                 PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                    FILTER (WHERE {q_expr} BETWEEN %s AND %s) as prev_median
+                    FILTER (WHERE {q_expr} BETWEEN ? AND ?) as prev_median
             FROM transactions t
             WHERE {" AND ".join(no_yr_conds)}
             """,
@@ -1250,6 +1260,7 @@ def create_dashboard_router(
                         ", ward" if by_municipality else ""
                     )
                     if munis:
+                        muni_ph = _in_placeholders(munis)
                         rows = run_query(
                             f"""
                             SELECT
@@ -1262,14 +1273,14 @@ def create_dashboard_router(
                                 ROUND(t.avg_price) as avg_price
                             FROM mv_price_trends t
                             {muni_join}
-                            WHERE t.prefecture_code = %s
-                              AND t.municipality_code = ANY(%s::bpchar[])
-                              AND t.property_type_raw = %s
+                            WHERE t.prefecture_code = ?
+                              AND t.municipality_code IN ({muni_ph})
+                              AND t.property_type_raw = ?
                               AND t.property_type_key IS NOT NULL
-                              AND t.transaction_year BETWEEN %s AND %s
+                              AND t.transaction_year BETWEEN ? AND ?
                             ORDER BY {order_by}
                             """,
-                            (pref, list(munis), props[0], yr_lo, yr_hi),
+                            (pref, *munis, props[0], yr_lo, yr_hi),
                             reraise_schema_errors=True,
                         )
                     else:
@@ -1283,11 +1294,11 @@ def create_dashboard_router(
                                 t.median_price_m2::DOUBLE PRECISION as median_price_m2,
                                 ROUND(t.avg_price) as avg_price
                             FROM mv_price_trends t
-                            WHERE t.prefecture_code = %s
+                            WHERE t.prefecture_code = ?
                               AND t.municipality_code IS NULL
-                              AND t.property_type_raw = %s
+                              AND t.property_type_raw = ?
                               AND t.property_type_key IS NOT NULL
-                              AND t.transaction_year BETWEEN %s AND %s
+                              AND t.transaction_year BETWEEN ? AND ?
                             ORDER BY t.transaction_year, t.transaction_quarter
                             """,
                             (pref, props[0], yr_lo, yr_hi),
@@ -1305,9 +1316,9 @@ def create_dashboard_router(
                                 median_price_m2::DOUBLE PRECISION as median_price_m2,
                                 ROUND(avg_price) as avg_price
                             FROM mv_prefecture_trends
-                            WHERE prefecture_code = %s
+                            WHERE prefecture_code = ?
                               AND is_all_types = TRUE
-                              AND transaction_year BETWEEN %s AND %s
+                              AND transaction_year BETWEEN ? AND ?
                             ORDER BY transaction_year, transaction_quarter
                             """,
                             (pref, yr_lo, yr_hi),
@@ -1324,16 +1335,16 @@ def create_dashboard_router(
                                 median_price_m2::DOUBLE PRECISION as median_price_m2,
                                 ROUND(avg_price) as avg_price
                             FROM mv_prefecture_trends
-                            WHERE prefecture_code = %s
+                            WHERE prefecture_code = ?
                               AND is_all_types = FALSE
-                              AND property_type_raw = %s
-                              AND transaction_year BETWEEN %s AND %s
+                              AND property_type_raw = ?
+                              AND transaction_year BETWEEN ? AND ?
                             ORDER BY transaction_year, transaction_quarter
                             """,
                             (pref, props[0], yr_lo, yr_hi),
                             reraise_schema_errors=True,
                         )
-            except (UndefinedTable, UndefinedColumn):
+            except SCHEMA_ERRORS:
                 logger.warning("MV fast path unavailable in /dashboard/charts/trends; falling back")
                 rows = None
 
@@ -1461,7 +1472,8 @@ def create_dashboard_router(
             SELECT t.unit_price, t.transaction_year, t.transaction_quarter
             FROM transactions t
             WHERE {" AND ".join(conds)}
-            LIMIT %s
+            ORDER BY HASH(t.id)
+            LIMIT ?
             """,
             (*params, limit),
         )
@@ -1607,7 +1619,7 @@ def create_dashboard_router(
         """
         if total_matching is not None and total_matching > limit * 3:
             stride = max(2, int(total_matching // limit))
-            conds.append("MOD(t.id, %s) = 0")
+            conds.append("MOD(t.id, ?) = 0")
             params.extend([stride, limit])
             order_sql = ""
         else:
@@ -1620,7 +1632,7 @@ def create_dashboard_router(
             FROM transactions t
             WHERE {" AND ".join(conds)}
             {order_sql}
-            LIMIT %s
+            LIMIT ?
             """,
             tuple(params),
         )
@@ -1731,7 +1743,7 @@ def create_dashboard_router(
                     prop_filter = (
                         "is_all_types = TRUE"
                         if not props
-                        else "is_all_types = FALSE AND property_type_raw = %s"
+                        else "is_all_types = FALSE AND property_type_raw = ?"
                     )
                     mv_params: List[Any] = [end_yr, end_yr, end_yr, end_yr, prev_year]
                     if props:
@@ -1742,22 +1754,22 @@ def create_dashboard_router(
                         SELECT
                             prefecture_code as code,
                             name,
-                            COALESCE(MAX(transactions) FILTER (WHERE transaction_year = %s), 0)::BIGINT as transactions,
-                            ROUND(MAX(avg_price_m2) FILTER (WHERE transaction_year = %s)) as avg_price_m2,
-                            MAX(median_price_m2) FILTER (WHERE transaction_year = %s) as median_price_m2,
-                            MAX(median_price_m2) FILTER (WHERE transaction_year = %s) as latest_median_m2,
-                            MAX(median_price_m2) FILTER (WHERE transaction_year = %s) as prev_median_m2
+                            COALESCE(MAX(transactions) FILTER (WHERE transaction_year = ?), 0)::BIGINT as transactions,
+                            ROUND(MAX(avg_price_m2) FILTER (WHERE transaction_year = ?)) as avg_price_m2,
+                            MAX(median_price_m2) FILTER (WHERE transaction_year = ?) as median_price_m2,
+                            MAX(median_price_m2) FILTER (WHERE transaction_year = ?) as latest_median_m2,
+                            MAX(median_price_m2) FILTER (WHERE transaction_year = ?) as prev_median_m2
                         FROM mv_prefecture_yearly
                         WHERE {prop_filter}
-                          AND transaction_year IN (%s, %s)
+                          AND transaction_year IN (?, ?)
                         GROUP BY prefecture_code, name
-                        HAVING COALESCE(MAX(transactions) FILTER (WHERE transaction_year = %s), 0) >= 10
+                        HAVING COALESCE(MAX(transactions) FILTER (WHERE transaction_year = ?), 0) >= 10
                         ORDER BY median_price_m2 DESC NULLS LAST
                         """,
                         tuple(mv_params),
                         reraise_schema_errors=True,
                     )
-                except (UndefinedTable, UndefinedColumn):
+                except SCHEMA_ERRORS:
                     logger.warning("mv_prefecture_yearly unavailable in /areas/comparison; falling back")
                     rows = None
 
@@ -1770,26 +1782,26 @@ def create_dashboard_router(
                 conds.append("t.transaction_quarter IS NOT NULL")
                 q_expr = "(t.transaction_year * 4 + t.transaction_quarter - 1)"
                 if latest_only:
-                    conds.append("t.transaction_year BETWEEN %s AND %s")
+                    conds.append("t.transaction_year BETWEEN ? AND ?")
                     params.extend([prev_min_yr, end_yr])
                     rows = run_query(
                         f"""
                         SELECT
                             p.code as code,
                             p.name_en as name,
-                            COUNT(*) FILTER (WHERE {q_expr} BETWEEN %s AND %s) as transactions,
-                            ROUND(AVG(t.unit_price) FILTER (WHERE {q_expr} BETWEEN %s AND %s)) as avg_price_m2,
+                            COUNT(*) FILTER (WHERE {q_expr} BETWEEN ? AND ?) as transactions,
+                            ROUND(AVG(t.unit_price) FILTER (WHERE {q_expr} BETWEEN ? AND ?)) as avg_price_m2,
                             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                                FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as median_price_m2,
+                                FILTER (WHERE {q_expr} BETWEEN ? AND ?)::INTEGER as median_price_m2,
                             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                                FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as latest_median_m2,
+                                FILTER (WHERE {q_expr} BETWEEN ? AND ?)::INTEGER as latest_median_m2,
                             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                                FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as prev_median_m2
+                                FILTER (WHERE {q_expr} BETWEEN ? AND ?)::INTEGER as prev_median_m2
                         FROM transactions t
                         JOIN prefectures p ON t.prefecture_code = p.code
                         WHERE {" AND ".join(conds)}
                         GROUP BY p.code, p.name_en
-                        HAVING COUNT(*) FILTER (WHERE {q_expr} BETWEEN %s AND %s) >= 10
+                        HAVING COUNT(*) FILTER (WHERE {q_expr} BETWEEN ? AND ?) >= 10
                         ORDER BY median_price_m2 DESC NULLS LAST
                         """,
                         (
@@ -1798,26 +1810,26 @@ def create_dashboard_router(
                         ),
                     )
                 else:
-                    conds.append("t.transaction_year BETWEEN %s AND %s")
+                    conds.append("t.transaction_year BETWEEN ? AND ?")
                     params.extend([min(yr_start, prev_min_yr), max(yr_end, end_yr)])
                     rows = run_query(
                         f"""
                         SELECT
                             p.code as code,
                             p.name_en as name,
-                            COUNT(*) FILTER (WHERE t.transaction_year BETWEEN %s AND %s) as transactions,
-                            ROUND(AVG(t.unit_price) FILTER (WHERE t.transaction_year BETWEEN %s AND %s)) as avg_price_m2,
+                            COUNT(*) FILTER (WHERE t.transaction_year BETWEEN ? AND ?) as transactions,
+                            ROUND(AVG(t.unit_price) FILTER (WHERE t.transaction_year BETWEEN ? AND ?)) as avg_price_m2,
                             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                                FILTER (WHERE t.transaction_year BETWEEN %s AND %s)::INTEGER as median_price_m2,
+                                FILTER (WHERE t.transaction_year BETWEEN ? AND ?)::INTEGER as median_price_m2,
                             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                                FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as latest_median_m2,
+                                FILTER (WHERE {q_expr} BETWEEN ? AND ?)::INTEGER as latest_median_m2,
                             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                                FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as prev_median_m2
+                                FILTER (WHERE {q_expr} BETWEEN ? AND ?)::INTEGER as prev_median_m2
                         FROM transactions t
                         JOIN prefectures p ON t.prefecture_code = p.code
                         WHERE {" AND ".join(conds)}
                         GROUP BY p.code, p.name_en
-                        HAVING COUNT(*) FILTER (WHERE t.transaction_year BETWEEN %s AND %s) >= 10
+                        HAVING COUNT(*) FILTER (WHERE t.transaction_year BETWEEN ? AND ?) >= 10
                         ORDER BY median_price_m2 DESC NULLS LAST
                         """,
                         (
@@ -1839,17 +1851,17 @@ def create_dashboard_router(
                         SELECT
                             municipality_code as code,
                             name,
-                            COALESCE(MAX(transactions) FILTER (WHERE transaction_year = %s), 0)::BIGINT as transactions,
-                            ROUND(MAX(avg_price_m2) FILTER (WHERE transaction_year = %s)) as avg_price_m2,
-                            MAX(median_price_m2) FILTER (WHERE transaction_year = %s) as median_price_m2,
-                            MAX(median_price_m2) FILTER (WHERE transaction_year = %s) as latest_median_m2,
-                            MAX(median_price_m2) FILTER (WHERE transaction_year = %s) as prev_median_m2
+                            COALESCE(MAX(transactions) FILTER (WHERE transaction_year = ?), 0)::BIGINT as transactions,
+                            ROUND(MAX(avg_price_m2) FILTER (WHERE transaction_year = ?)) as avg_price_m2,
+                            MAX(median_price_m2) FILTER (WHERE transaction_year = ?) as median_price_m2,
+                            MAX(median_price_m2) FILTER (WHERE transaction_year = ?) as latest_median_m2,
+                            MAX(median_price_m2) FILTER (WHERE transaction_year = ?) as prev_median_m2
                         FROM mv_ward_stats
-                        WHERE prefecture_code = %s
-                          AND property_type_raw = %s
-                          AND transaction_year IN (%s, %s)
+                        WHERE prefecture_code = ?
+                          AND property_type_raw = ?
+                          AND transaction_year IN (?, ?)
                         GROUP BY municipality_code, name
-                        HAVING COALESCE(MAX(transactions) FILTER (WHERE transaction_year = %s), 0) >= 5
+                        HAVING COALESCE(MAX(transactions) FILTER (WHERE transaction_year = ?), 0) >= 5
                         ORDER BY median_price_m2 DESC NULLS LAST
                         """,
                         (
@@ -1858,7 +1870,7 @@ def create_dashboard_router(
                         ),
                         reraise_schema_errors=True,
                     )
-                except (UndefinedTable, UndefinedColumn):
+                except SCHEMA_ERRORS:
                     logger.warning("mv_ward_stats unavailable in /areas/comparison; falling back")
                     rows = None
 
@@ -1871,26 +1883,26 @@ def create_dashboard_router(
                 conds.append("t.transaction_quarter IS NOT NULL")
                 q_expr = "(t.transaction_year * 4 + t.transaction_quarter - 1)"
                 if latest_only:
-                    conds.append("t.transaction_year BETWEEN %s AND %s")
+                    conds.append("t.transaction_year BETWEEN ? AND ?")
                     params.extend([prev_min_yr, end_yr])
                     rows = run_query(
                         f"""
                         SELECT
                             m.code as code,
                             COALESCE(m.name_en, m.name_ja) as name,
-                            COUNT(*) FILTER (WHERE {q_expr} BETWEEN %s AND %s) as transactions,
-                            ROUND(AVG(t.unit_price) FILTER (WHERE {q_expr} BETWEEN %s AND %s)) as avg_price_m2,
+                            COUNT(*) FILTER (WHERE {q_expr} BETWEEN ? AND ?) as transactions,
+                            ROUND(AVG(t.unit_price) FILTER (WHERE {q_expr} BETWEEN ? AND ?)) as avg_price_m2,
                             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                                FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as median_price_m2,
+                                FILTER (WHERE {q_expr} BETWEEN ? AND ?)::INTEGER as median_price_m2,
                             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                                FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as latest_median_m2,
+                                FILTER (WHERE {q_expr} BETWEEN ? AND ?)::INTEGER as latest_median_m2,
                             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                                FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as prev_median_m2
+                                FILTER (WHERE {q_expr} BETWEEN ? AND ?)::INTEGER as prev_median_m2
                         FROM transactions t
                         JOIN municipalities m ON t.municipality_code = m.code
                         WHERE {" AND ".join(conds)}
                         GROUP BY m.code, m.name_en, m.name_ja
-                        HAVING COUNT(*) FILTER (WHERE {q_expr} BETWEEN %s AND %s) >= 5
+                        HAVING COUNT(*) FILTER (WHERE {q_expr} BETWEEN ? AND ?) >= 5
                         ORDER BY median_price_m2 DESC NULLS LAST
                         """,
                         (
@@ -1899,26 +1911,26 @@ def create_dashboard_router(
                         ),
                     )
                 else:
-                    conds.append("t.transaction_year BETWEEN %s AND %s")
+                    conds.append("t.transaction_year BETWEEN ? AND ?")
                     params.extend([min(yr_start, prev_min_yr), max(yr_end, end_yr)])
                     rows = run_query(
                         f"""
                         SELECT
                             m.code as code,
                             COALESCE(m.name_en, m.name_ja) as name,
-                            COUNT(*) FILTER (WHERE t.transaction_year BETWEEN %s AND %s) as transactions,
-                            ROUND(AVG(t.unit_price) FILTER (WHERE t.transaction_year BETWEEN %s AND %s)) as avg_price_m2,
+                            COUNT(*) FILTER (WHERE t.transaction_year BETWEEN ? AND ?) as transactions,
+                            ROUND(AVG(t.unit_price) FILTER (WHERE t.transaction_year BETWEEN ? AND ?)) as avg_price_m2,
                             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                                FILTER (WHERE t.transaction_year BETWEEN %s AND %s)::INTEGER as median_price_m2,
+                                FILTER (WHERE t.transaction_year BETWEEN ? AND ?)::INTEGER as median_price_m2,
                             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                                FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as latest_median_m2,
+                                FILTER (WHERE {q_expr} BETWEEN ? AND ?)::INTEGER as latest_median_m2,
                             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                                FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as prev_median_m2
+                                FILTER (WHERE {q_expr} BETWEEN ? AND ?)::INTEGER as prev_median_m2
                         FROM transactions t
                         JOIN municipalities m ON t.municipality_code = m.code
                         WHERE {" AND ".join(conds)}
                         GROUP BY m.code, m.name_en, m.name_ja
-                        HAVING COUNT(*) FILTER (WHERE t.transaction_year BETWEEN %s AND %s) >= 5
+                        HAVING COUNT(*) FILTER (WHERE t.transaction_year BETWEEN ? AND ?) >= 5
                         ORDER BY median_price_m2 DESC NULLS LAST
                         """,
                         (
@@ -2044,7 +2056,7 @@ def create_dashboard_router(
             conds.append("t.building_year IS NOT NULL")
             age_expr = "(t.transaction_year - t.building_year)"
             for bucket in sorted(ages):
-                case_parts.append(f"WHEN {age_expr} BETWEEN %s AND %s THEN %s")
+                case_parts.append(f"WHEN {age_expr} BETWEEN ? AND ? THEN ?")
                 case_params.extend([bucket - 2, bucket + 2, f"{bucket}yr"])
         else:
             presets = (
@@ -2081,19 +2093,19 @@ def create_dashboard_router(
                 conds.append("t.area_m2 IS NOT NULL")
                 for name, low, high in chosen:
                     if low == 0:
-                        case_parts.append("WHEN t.area_m2 <= %s THEN %s")
+                        case_parts.append("WHEN t.area_m2 <= ? THEN ?")
                         case_params.extend([high, name])
                     else:
-                        case_parts.append("WHEN t.area_m2 > %s AND t.area_m2 <= %s THEN %s")
+                        case_parts.append("WHEN t.area_m2 > ? AND t.area_m2 <= ? THEN ?")
                         case_params.extend([low, high, name])
             else:
                 conds.append("t.trade_price IS NOT NULL")
                 for name, low, high in chosen:
                     if low == 0:
-                        case_parts.append("WHEN t.trade_price <= %s THEN %s")
+                        case_parts.append("WHEN t.trade_price <= ? THEN ?")
                         case_params.extend([high * 1_000_000, name])
                     else:
-                        case_parts.append("WHEN t.trade_price > %s AND t.trade_price <= %s THEN %s")
+                        case_parts.append("WHEN t.trade_price > ? AND t.trade_price <= ? THEN ?")
                         case_params.extend([low * 1_000_000, high * 1_000_000, name])
 
         cohort_expr = "CASE " + " ".join(case_parts) + " ELSE NULL END"
@@ -2208,7 +2220,7 @@ def create_dashboard_router(
             GROUP BY t.district_name
             HAVING COUNT(*) >= 5
             ORDER BY median_price_m2 DESC
-            LIMIT %s
+            LIMIT ?
             """,
             (*params, limit),
         )
@@ -2275,8 +2287,8 @@ def create_dashboard_router(
         conds, params = _build_where_conditions(
             filters, table_alias="t.", exclude=("districts",)
         )
-        conds.append("t.district_name = ANY(%s)")
-        params.append(district_list)
+        conds.append(f"t.district_name IN ({_in_placeholders(district_list)})")
+        params.extend(district_list)
 
         if frequency == "Yearly":
             select = """
@@ -2353,15 +2365,15 @@ def create_dashboard_router(
         min_year = max_year - 3
 
         comp_conds = [
-            "t.municipality_code = %s",
-            "t.property_type_raw = %s",
+            "t.municipality_code = ?",
+            "t.property_type_raw = ?",
             "t.unit_price IS NOT NULL",
             "t.unit_price > 0",
             "t.unit_price < 50000000",
             "t.area_m2 NOT IN (9999, 8888)",
             "t.trade_price >= 1000",
-            "t.transaction_year BETWEEN %s AND %s",
-            "t.area_m2 BETWEEN %s AND %s",
+            "t.transaction_year BETWEEN ? AND ?",
+            "t.area_m2 BETWEEN ? AND ?",
         ]
         comp_params: List[Any] = [
             code,
@@ -2374,13 +2386,13 @@ def create_dashboard_router(
         if building_year is not None and building_year > 0:
             building_age = max(0, max_year - int(building_year))
             comp_conds.append("t.building_year IS NOT NULL")
-            comp_conds.append("(t.transaction_year - t.building_year) BETWEEN %s AND %s")
+            comp_conds.append("(t.transaction_year - t.building_year) BETWEEN ? AND ?")
             comp_params.extend([max(0, building_age - 10), building_age + 10])
         if floor_plan and floor_plan.strip():
-            comp_conds.append("t.floor_plan = %s")
+            comp_conds.append("t.floor_plan = ?")
             comp_params.append(floor_plan.strip())
         if district_name and district_name.strip():
-            comp_conds.append("t.district_name = %s")
+            comp_conds.append("t.district_name = ?")
             comp_params.append(district_name.strip())
 
         comparables = run_query(
@@ -2429,16 +2441,16 @@ def create_dashboard_router(
                     transaction_quarter,
                     median_price_m2 as ward_median
                 FROM mv_price_trends
-                WHERE municipality_code = %s
-                  AND property_type_raw = %s
+                WHERE municipality_code = ?
+                  AND property_type_raw = ?
                   AND property_type_key IS NOT NULL
-                  AND transaction_year BETWEEN %s AND %s
+                  AND transaction_year BETWEEN ? AND ?
                 ORDER BY transaction_year DESC, transaction_quarter DESC NULLS LAST
                 """,
                 (code, property_type, min_year, max_year),
                 reraise_schema_errors=True,
             )
-        except (UndefinedTable, UndefinedColumn):
+        except SCHEMA_ERRORS:
             logger.warning("mv_price_trends unavailable in valuation ward index; falling back")
             ward_idx = run_query(
                 """
@@ -2447,10 +2459,10 @@ def create_dashboard_router(
                     t.transaction_quarter,
                     PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price) as ward_median
                 FROM transactions t
-                WHERE t.municipality_code = %s
-                  AND t.property_type_raw = %s
+                WHERE t.municipality_code = ?
+                  AND t.property_type_raw = ?
                   AND t.unit_price IS NOT NULL AND t.unit_price > 0 AND t.unit_price < 50000000
-                  AND t.transaction_year BETWEEN %s AND %s
+                  AND t.transaction_year BETWEEN ? AND ?
                   AND t.transaction_quarter IS NOT NULL
                 GROUP BY t.transaction_year, t.transaction_quarter
                 ORDER BY t.transaction_year DESC, t.transaction_quarter DESC NULLS LAST
@@ -2581,13 +2593,13 @@ def create_dashboard_router(
                 PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)::INTEGER as median_price_m2,
                 COUNT(*) as count
             FROM transactions t
-            WHERE t.municipality_code = %s
-              AND t.property_type_raw = %s
+            WHERE t.municipality_code = ?
+              AND t.property_type_raw = ?
               AND t.unit_price IS NOT NULL AND t.unit_price > 0 AND t.unit_price < 50000000
-              AND t.area_m2 BETWEEN %s AND %s
+              AND t.area_m2 BETWEEN ? AND ?
               AND t.area_m2 NOT IN (9999, 8888) AND t.trade_price >= 1000
               AND t.building_year IS NOT NULL
-              AND (t.transaction_year - t.building_year) BETWEEN %s AND %s
+              AND (t.transaction_year - t.building_year) BETWEEN ? AND ?
             GROUP BY t.transaction_year
             HAVING COUNT(*) >= 5
             ORDER BY t.transaction_year
@@ -2623,13 +2635,13 @@ def create_dashboard_router(
             """
             SELECT
                 PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                    FILTER (WHERE (t.transaction_year - t.building_year) BETWEEN %s AND %s) as price_at_purchase_age,
+                    FILTER (WHERE (t.transaction_year - t.building_year) BETWEEN ? AND ?) as price_at_purchase_age,
                 PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                    FILTER (WHERE (t.transaction_year - t.building_year) BETWEEN %s AND %s) as price_at_current_age
+                    FILTER (WHERE (t.transaction_year - t.building_year) BETWEEN ? AND ?) as price_at_current_age
             FROM transactions t
-            WHERE t.municipality_code = %s
-              AND t.property_type_raw = %s
-              AND t.transaction_year >= %s
+            WHERE t.municipality_code = ?
+              AND t.property_type_raw = ?
+              AND t.transaction_year >= ?
               AND t.unit_price IS NOT NULL AND t.unit_price > 0 AND t.unit_price < 50000000
               AND t.area_m2 NOT IN (9999, 8888) AND t.trade_price >= 1000
               AND t.building_year IS NOT NULL
@@ -2720,14 +2732,14 @@ def create_dashboard_router(
                 rows = run_query(
                     f"""
                     SELECT renovation,
-                      (building_age / 5 * 5) as age_bucket,
+                      ((building_age // 5) * 5) as age_bucket,
                       COUNT(*) as n,
                       PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY unit_price)::INTEGER as median_price
                     FROM transactions t
                     WHERE renovation IN ('Done', 'Not yet')
                       AND building_age BETWEEN 0 AND 55
                       AND unit_price > 0 AND unit_price < 50000000
-                      AND property_type_raw = %s
+                      AND property_type_raw = ?
                       {q_clause}
                       {loc_clause}
                     GROUP BY renovation, age_bucket
@@ -2753,9 +2765,9 @@ def create_dashboard_router(
                 rows = run_query(
                     f"""
                     SELECT transaction_year,
-                      COUNT(*) FILTER (WHERE property_type_raw = %s) as condo_count,
+                      COUNT(*) FILTER (WHERE property_type_raw = ?) as condo_count,
                       PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY unit_price)
-                        FILTER (WHERE property_type_raw = %s)::INTEGER as median_price
+                        FILTER (WHERE property_type_raw = ?)::INTEGER as median_price
                     FROM transactions t
                     WHERE unit_price > 0 AND unit_price < 50000000
                       AND transaction_year >= 2010
@@ -2788,7 +2800,7 @@ def create_dashboard_router(
                     WHERE transaction_year >= 2022
                       AND building_age BETWEEN 0 AND 55
                       AND unit_price > 0 AND unit_price < 50000000
-                      AND property_type_raw = %s
+                      AND property_type_raw = ?
                       {q_clause}
                       {loc_clause}
                     GROUP BY building_age
@@ -2824,7 +2836,7 @@ def create_dashboard_router(
                     WHERE structure IN ('W', 'RC', 'SRC', 'S', 'LS')
                       AND transaction_year >= 2010
                       AND unit_price > 0 AND unit_price < 50000000
-                      AND property_type_raw = %s
+                      AND property_type_raw = ?
                       {q_clause}
                       {loc_clause}
                     GROUP BY transaction_year, structure_group
@@ -2890,9 +2902,9 @@ def create_dashboard_router(
                     f"""
                     SELECT
                       CASE
-                        WHEN remarks ILIKE %s OR remarks ILIKE %s THEN 'Auction/Court'
-                        WHEN remarks ILIKE %s THEN 'Related Party'
-                        WHEN remarks ILIKE %s THEN 'Adjacent Land'
+                        WHEN remarks ILIKE ? OR remarks ILIKE ? THEN 'Auction/Court'
+                        WHEN remarks ILIKE ? THEN 'Related Party'
+                        WHEN remarks ILIKE ? THEN 'Adjacent Land'
                         ELSE 'Arms-length'
                       END as deal_type,
                       property_type_raw,
@@ -2900,7 +2912,7 @@ def create_dashboard_router(
                       PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY unit_price)::INTEGER as median_price
                     FROM transactions t
                     WHERE unit_price > 0 AND unit_price < 50000000
-                      AND property_type_raw IN (%s, %s)
+                      AND property_type_raw IN (?, ?)
                       {q_clause}
                       {loc_clause}
                     GROUP BY deal_type, property_type_raw
@@ -2940,7 +2952,7 @@ def create_dashboard_router(
                     WHERE land_shape IS NOT NULL AND land_shape != ''
                       AND transaction_year >= 2020
                       AND unit_price > 0 AND unit_price < 50000000
-                      AND property_type_raw = %s
+                      AND property_type_raw = ?
                       {q_clause}
                       {loc_clause}
                     GROUP BY land_shape
@@ -2965,7 +2977,7 @@ def create_dashboard_router(
                     WHERE road_width_m IS NOT NULL
                       AND transaction_year >= 2020
                       AND unit_price > 0 AND unit_price < 50000000
-                      AND property_type_raw = %s
+                      AND property_type_raw = ?
                       {q_clause}
                       {loc_clause}
                     GROUP BY road_band
@@ -3007,16 +3019,16 @@ def create_dashboard_router(
                                 transactions as n
                             FROM mv_ward_stats
                             WHERE prefecture_code = '13'
-                              AND property_type_raw = %s
+                              AND property_type_raw = ?
                               AND transaction_year >= 2010
-                              AND name_en LIKE %s
+                              AND name_en LIKE ?
                               AND transactions >= 20
                             ORDER BY transaction_year, median_price DESC
                             """,
                             (CONDO_PROPERTY_TYPE, "%Ward%"),
                             reraise_schema_errors=True,
                         )
-                    except (UndefinedTable, UndefinedColumn):
+                    except SCHEMA_ERRORS:
                         logger.warning("mv_ward_stats unavailable in ward_rankings; falling back")
                         rows = None
                 if rows is None:
@@ -3029,10 +3041,10 @@ def create_dashboard_router(
                         FROM transactions t
                         JOIN municipalities m ON t.municipality_code = m.code
                         WHERE t.prefecture_code = '13'
-                          AND t.property_type_raw = %s
+                          AND t.property_type_raw = ?
                           AND t.transaction_year >= 2010
                           AND t.unit_price > 0 AND t.unit_price < 50000000
-                          AND m.name_en LIKE %s
+                          AND m.name_en LIKE ?
                           {q_clause}
                         GROUP BY t.transaction_year, m.name_en
                         HAVING COUNT(*) >= 20
@@ -3100,10 +3112,10 @@ def create_dashboard_router(
                     f"""
                     SELECT
                       CASE
-                        WHEN floor_area_ratio <= 80  THEN %s
-                        WHEN floor_area_ratio <= 200 THEN %s
-                        WHEN floor_area_ratio <= 400 THEN %s
-                        ELSE                              %s
+                        WHEN floor_area_ratio <= 80  THEN ?
+                        WHEN floor_area_ratio <= 200 THEN ?
+                        WHEN floor_area_ratio <= 400 THEN ?
+                        ELSE                              ?
                       END as far_band,
                       COUNT(*) as n,
                       PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY unit_price)::INTEGER as median_price
@@ -3111,7 +3123,7 @@ def create_dashboard_router(
                     WHERE floor_area_ratio IS NOT NULL
                       AND transaction_year >= 2020
                       AND unit_price > 0 AND unit_price < 50000000
-                      AND property_type_raw = %s
+                      AND property_type_raw = ?
                       {q_clause}
                       {loc_clause}
                     GROUP BY far_band
@@ -3152,14 +3164,14 @@ def create_dashboard_router(
                                 median_price_m2 as median_price
                             FROM mv_prefecture_yearly
                             WHERE is_all_types = TRUE
-                              AND transaction_year BETWEEN 2016 AND %s
+                              AND transaction_year BETWEEN 2016 AND ?
                               AND transactions >= 30
                             ORDER BY name, transaction_year
                             """,
                             (eff_max,),
                             reraise_schema_errors=True,
                         )
-                    except (UndefinedTable, UndefinedColumn):
+                    except SCHEMA_ERRORS:
                         logger.warning("mv_prefecture_yearly unavailable in rural_surge; falling back")
                         rows = None
                 if rows is None:
@@ -3173,7 +3185,7 @@ def create_dashboard_router(
                         JOIN prefectures p ON t.prefecture_code = p.code
                         WHERE t.unit_price IS NOT NULL
                           AND t.unit_price > 0
-                          AND t.transaction_year BETWEEN 2016 AND %s
+                          AND t.transaction_year BETWEEN 2016 AND ?
                           {q_clause}
                         GROUP BY p.name_en, t.transaction_year
                         HAVING COUNT(*) >= 30
@@ -3209,7 +3221,7 @@ def create_dashboard_router(
                 year_clause = ""
                 yr_params: List[Any] = []
                 if year_min is not None or year_max is not None:
-                    year_clause = "AND t.transaction_year BETWEEN %s AND %s"
+                    year_clause = "AND t.transaction_year BETWEEN ? AND ?"
                     yr_params = [eff_min, eff_max]
 
                 sapporo_likes = ["%Kita%jo%", "%Minami%jo%", "%Odori%", "%Sapporo%", "%Chuo%"]
@@ -3224,13 +3236,13 @@ def create_dashboard_router(
                                 WHEN t.municipality_code BETWEEN '40101' AND '40109' THEN 'Fukuoka'
                                 WHEN t.municipality_code BETWEEN '26101' AND '26111' THEN 'Kyoto'
                                 WHEN t.prefecture_code = '01' AND (
-                                    t.district_name ILIKE %s OR
-                                    t.district_name ILIKE %s OR
-                                    t.district_name ILIKE %s OR
-                                    t.district_name ILIKE %s OR
-                                    t.district_name ILIKE %s
+                                    t.district_name ILIKE ? OR
+                                    t.district_name ILIKE ? OR
+                                    t.district_name ILIKE ? OR
+                                    t.district_name ILIKE ? OR
+                                    t.district_name ILIKE ?
                                 )
-                                AND t.district_name NOT ILIKE %s
+                                AND t.district_name NOT ILIKE ?
                                 AND t.district_name NOT IN ('Chuo1jo', 'Chuo2jo', 'Omagarichuo')
                                 AND t.district_name NOT IN ('Kyoeiodori', 'Minamiodori', 'Shimbashiodori', 'Kitaodori')
                                 THEN 'Sapporo'
@@ -3245,14 +3257,14 @@ def create_dashboard_router(
                             OR t.municipality_code BETWEEN '40101' AND '40109'
                             OR t.municipality_code BETWEEN '26101' AND '26111'
                             OR (t.prefecture_code = '01' AND (
-                                t.district_name ILIKE %s OR
-                                t.district_name ILIKE %s OR
-                                t.district_name ILIKE %s OR
-                                t.district_name ILIKE %s OR
-                                t.district_name ILIKE %s
+                                t.district_name ILIKE ? OR
+                                t.district_name ILIKE ? OR
+                                t.district_name ILIKE ? OR
+                                t.district_name ILIKE ? OR
+                                t.district_name ILIKE ?
                             ))
                         )
-                          AND t.property_type_raw = %s
+                          AND t.property_type_raw = ?
                           AND t.unit_price IS NOT NULL
                           AND t.unit_price > 0
                           {year_clause}
@@ -3330,7 +3342,7 @@ def create_dashboard_router(
                             t.transaction_year as year,
                             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)::NUMERIC as median_jpy
                         FROM transactions t
-                        WHERE t.property_type_raw = %s
+                        WHERE t.property_type_raw = ?
                           AND t.transaction_year >= 2010
                           AND t.unit_price > 0 AND t.unit_price < 50000000
                           {q_clause}
@@ -3371,11 +3383,12 @@ def create_dashboard_router(
             # property_type
             target_pref = pref or "13"
             eff_min, eff_max = _effective_year_range(year_min, year_max)
-            prop_params: List[Any] = [target_pref, INSIGHT_PROPERTY_TYPES, eff_min, eff_max]
+            prop_ph = _in_placeholders(INSIGHT_PROPERTY_TYPES)
+            prop_params: List[Any] = [target_pref, *INSIGHT_PROPERTY_TYPES, eff_min, eff_max]
             muni_sql = ""
             if munis:
-                muni_sql = " AND t.municipality_code = ANY(%s::bpchar[])"
-                prop_params.append(list(munis))
+                muni_sql = f" AND t.municipality_code IN ({_in_placeholders(munis)})"
+                prop_params.extend(munis)
             rows = run_query(
                 f"""
                 SELECT
@@ -3383,9 +3396,9 @@ def create_dashboard_router(
                     t.transaction_year as year,
                     PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)::INTEGER as median_price
                 FROM transactions t
-                WHERE t.prefecture_code = %s
-                  AND t.property_type_raw = ANY(%s)
-                  AND t.transaction_year BETWEEN %s AND %s
+                WHERE t.prefecture_code = ?
+                  AND t.property_type_raw IN ({prop_ph})
+                  AND t.transaction_year BETWEEN ? AND ?
                   AND t.unit_price IS NOT NULL
                   AND t.unit_price > 0
                   {q_clause}
@@ -3438,7 +3451,7 @@ def create_dashboard_router(
             audit_rows: List[Dict[str, Any]] = []
             try:
                 audit_rows = run_query("SELECT * FROM mv_db_summary", reraise_schema_errors=True)
-            except (UndefinedTable, UndefinedColumn):
+            except SCHEMA_ERRORS:
                 logger.warning("mv_db_summary unavailable in audit/summary; falling back")
 
             if not audit_rows or audit_rows[0].get("total_records") is None:
@@ -3533,7 +3546,7 @@ def create_dashboard_router(
             FROM transactions t
             {where_sql}
             ORDER BY t.id DESC
-            LIMIT %s
+            LIMIT ?
             """,
             (limit,),
         )

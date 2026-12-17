@@ -8,8 +8,8 @@ p25/p50/p75/p90 for total price and unit price per municipality, broken down
 by property segment and condominium size band, plus top districts ranked by
 median unit price.
 
-All builders return ``(query, params)`` tuples suitable for psycopg2. The
-``params`` list is ordered exactly like the ``%s`` placeholders appear in the
+All builders return ``(query, params)`` tuples suitable for DuckDB. The
+``params`` list is ordered exactly like the ``?`` placeholders appear in the
 query text (municipality codes first, then feature-specific values, then any
 ``extra_params`` from the caller's shared filter conditions).
 """
@@ -115,8 +115,8 @@ def _percentile_agg_columns():
     """Compute p25/p50/p75/p90 for trade_price and unit_price with 2 sorts instead of 8."""
     return """
         COUNT(*) as transaction_count,
-        PERCENTILE_CONT(ARRAY[0.25, 0.5, 0.75, 0.9]) WITHIN GROUP (ORDER BY t.trade_price) as tp,
-        PERCENTILE_CONT(ARRAY[0.25, 0.5, 0.75, 0.9]) WITHIN GROUP (ORDER BY t.unit_price) as up
+        quantile_cont(t.trade_price, [0.25, 0.5, 0.75, 0.9]) as tp,
+        quantile_cont(t.unit_price, [0.25, 0.5, 0.75, 0.9]) as up
     """
 
 
@@ -164,7 +164,7 @@ def _size_band_order_expr():
 def _snapshot_where(codes, extra_conditions=None, extra_params=None,
                     extra_first_conditions=None, extra_first_params=None):
     """Build the shared WHERE clause preserving parameter placeholder order."""
-    placeholders = ",".join(["%s"] * len(codes))
+    placeholders = ",".join(["?"] * len(codes))
     conditions = [f"t.municipality_code IN ({placeholders})"] + _BASE_CONDITIONS
     params = list(codes)
     if extra_first_conditions:
@@ -244,7 +244,7 @@ def build_snapshot_size_band_query(codes, extra_conditions=None, extra_params=No
         extra_conditions,
         extra_params,
         extra_first_conditions=[
-            "t.property_type_raw = %s",
+            "t.property_type_raw = ?",
         ],
         extra_first_params=[CONDO_PROPERTY_TYPE],
     )
@@ -305,7 +305,7 @@ def build_snapshot_district_query(codes, district_limit=SNAPSHOT_DISTRICT_LIMIT_
         {_percentile_select_columns()}
     FROM agg
     ORDER BY unit_price_p50 DESC NULLS LAST
-    LIMIT %s
+    LIMIT ?
     """
     params.append(district_limit)
     return query, params
