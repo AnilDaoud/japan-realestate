@@ -6,9 +6,13 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
+ARG APP_UID=1010
+ARG APP_GID=1010
+
 RUN apt-get update && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --shell /bin/bash appuser
+    && groupadd -g ${APP_GID} appuser \
+    && useradd -u ${APP_UID} -g ${APP_GID} --create-home --shell /bin/bash appuser
 
 # -----------------------------------------------------------------------------
 # API target (lightweight FastAPI + MCP backend)

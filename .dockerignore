@@ -27,6 +27,7 @@ docker-compose.yml
 .env
 .env.*
 backups/
+data/
 logs/
 *.sql
 *.md
