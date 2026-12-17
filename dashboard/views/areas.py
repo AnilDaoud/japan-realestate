@@ -35,11 +35,14 @@ def render_areas_tab(filters: Dict[str, Any], ctx: Dict[str, Any]) -> None:
             horizontal=True,
             key="area_scope_mode",
         )
+    area_mode_options = ["Trailing 4 Quarters", f"Full Period ({year_range[0]}-{year_range[1]})"]
+    if st.session_state.get("area_mode") not in area_mode_options:
+        st.session_state["area_mode"] = area_mode_options[0]
+
     with ctrl2:
         area_mode = st.radio(
             "Price Data",
-            options=[f"Latest Year ({year_range[1]})", f"Full Period ({year_range[0]}-{year_range[1]})"],
-            index=0,
+            options=area_mode_options,
             horizontal=True,
             key="area_mode",
         )
@@ -51,7 +54,7 @@ def render_areas_tab(filters: Dict[str, Any], ctx: Dict[str, Any]) -> None:
             key="area_metric_mode",
         )
 
-    use_latest_only = area_mode.startswith("Latest")
+    use_latest_only = area_mode == "Trailing 4 Quarters"
     is_national = scope_mode == "All Japan (47 Prefectures)"
     is_tokyo_23 = scope_mode == "Tokyo 23 Wards"
 
@@ -59,6 +62,8 @@ def render_areas_tab(filters: Dict[str, Any], ctx: Dict[str, Any]) -> None:
         header_slot.subheader("Area Comparison: All Japan (47 Prefectures)")
         with st.spinner("Loading all-Japan prefecture comparison..."):
             area_data = get_prefecture_comparison_data(filters, latest_only=use_latest_only)
+        ttm_window = area_data.attrs.get("ttm_window", f"{year_range[1]}")
+        ttm_prev_window = area_data.attrs.get("ttm_prev_window", f"{year_range[1] - 1}")
         area_label = "Prefecture"
     elif is_tokyo_23:
         header_slot.subheader("Area Comparison: Tokyo 23 Special Wards")
@@ -66,6 +71,8 @@ def render_areas_tab(filters: Dict[str, Any], ctx: Dict[str, Any]) -> None:
             area_data = get_area_comparison_data(
                 {**filters, "prefecture_code": "13"}, latest_only=use_latest_only
             )
+        ttm_window = area_data.attrs.get("ttm_window", f"{year_range[1]}")
+        ttm_prev_window = area_data.attrs.get("ttm_prev_window", f"{year_range[1] - 1}")
         if not area_data.empty:
             muni_codes = area_data["municipality_code"].astype(str).str.strip()
             area_data = area_data[(muni_codes >= "13101") & (muni_codes <= "13123")]
@@ -74,11 +81,15 @@ def render_areas_tab(filters: Dict[str, Any], ctx: Dict[str, Any]) -> None:
         header_slot.subheader(f"Area Comparison: {pref_name}")
         with st.spinner("Loading area comparison data..."):
             area_data = get_area_comparison_data(filters, latest_only=use_latest_only)
+        ttm_window = area_data.attrs.get("ttm_window", f"{year_range[1]}")
+        ttm_prev_window = area_data.attrs.get("ttm_prev_window", f"{year_range[1] - 1}")
         area_label = "Ward / City"
 
     if area_data.empty:
         st.warning("No data available for selected filters")
         return
+
+    period_display = f"Trailing 4Q ({ttm_window})" if use_latest_only else f"{year_range[0]}-{year_range[1]}"
 
     area_data = area_data.copy()
     area_data["display_median"] = convert_series_fx(
@@ -102,7 +113,7 @@ def render_areas_tab(filters: Dict[str, Any], ctx: Dict[str, Any]) -> None:
 
     use_yoy = metric_mode == "YoY % Change"
     value_col = "yoy_pct" if use_yoy else "display_median"
-    color_label = f"YoY % ({year_range[1]} vs {year_range[1] - 1})" if use_yoy else unit_label
+    color_label = f"YoY % ({ttm_window} vs {ttm_prev_window})" if use_yoy else unit_label
     color_scale = "RdBu_r" if use_yoy else "RdYlGn_r"
     midpoint = 0.0 if use_yoy else None
 
@@ -159,7 +170,7 @@ def render_areas_tab(filters: Dict[str, Any], ctx: Dict[str, Any]) -> None:
             color=value_col,
             color_continuous_scale=color_scale,
             color_continuous_midpoint=midpoint,
-            title=f"{metric_mode} by {area_label} ({color_label}) — {area_mode}{title_suffix}",
+            title=f"{metric_mode} by {area_label} ({color_label}) — {period_display}{title_suffix}",
             labels={value_col: color_label, "name": area_label},
             text="transactions",
         )
@@ -202,7 +213,7 @@ def render_areas_tab(filters: Dict[str, Any], ctx: Dict[str, Any]) -> None:
         "Transactions",
         f"Median ({unit_label})",
         f"Average ({unit_label})",
-        f"YoY % ({year_range[1]} vs {year_range[1] - 1})",
+        f"YoY % ({ttm_window} vs prior 4Q)",
     ]
     yoy_col_name = export_df.columns[-1]
 
@@ -220,7 +231,7 @@ def render_areas_tab(filters: Dict[str, Any], ctx: Dict[str, Any]) -> None:
         height=400,
     )
 
-    period_tag = str(year_range[1]) if use_latest_only else f"{year_range[0]}-{year_range[1]}"
+    period_tag = ttm_window.replace(" ", "").replace("–", "_") if use_latest_only else f"{year_range[0]}-{year_range[1]}"
     scope_tag = "all_japan" if is_national else ("tokyo_23_wards" if is_tokyo_23 else pref_name)
     st.download_button(
         label="📥 Download CSV",

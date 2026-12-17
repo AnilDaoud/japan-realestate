@@ -66,22 +66,80 @@ def get_period_summary_stats(filters: Dict[str, Any]) -> Tuple[int, float]:
     return cnt, med
 
 
-def get_latest_median_and_yoy(
+def _to_q_idx(year: int, quarter: int) -> int:
+    return int(year) * 4 + (int(quarter) - 1)
+
+
+def _from_q_idx(q_idx: int) -> Tuple[int, int]:
+    return (q_idx // 4, (q_idx % 4) + 1)
+
+
+def _format_ttm_window(end_year: int, end_quarter: int) -> str:
+    start_yr, start_q = _from_q_idx(_to_q_idx(end_year, end_quarter) - 3)
+    return f"{start_yr} Q{start_q}–{end_year} Q{end_quarter}"
+
+
+def _resolve_latest_quarter(
     filters: Dict[str, Any],
-) -> Tuple[Optional[float], Optional[str], Optional[int], Optional[int], Optional[float]]:
-    """Get latest-quarter median unit price and YoY % change using unified filters."""
-    pref = filters.get("prefecture_code")
-    if _has_no_advanced_filters(filters) and pref:
-        yr_lo, yr_hi = filters.get("year_range", (2005, 2026))
-        munis = filters.get("municipality_codes") or []
-        props = filters.get("property_types") or []
-        no_muni = bool(filters.get("no_municipality_data"))
+    exclude: Tuple[str, ...] = (),
+) -> Tuple[Optional[int], Optional[int]]:
+    """Resolve the latest (year, quarter) matching filters within year_range."""
+    excluded = set(exclude)
+    pref = None if "prefecture_code" in excluded else filters.get("prefecture_code")
+    munis = [] if "municipality_codes" in excluded else (filters.get("municipality_codes") or [])
+    no_muni = False if "municipality_codes" in excluded else bool(filters.get("no_municipality_data"))
+    props = filters.get("property_types") or []
+    yr_lo, yr_hi = filters.get("year_range", (2005, 2026))
+
+    mv_check_ok = (
+        filters.get("quality_filter", "exclude_critical") == "exclude_critical"
+        and not any(
+            filters.get(k)
+            for k in (
+                "structures",
+                "floor_plans",
+                "building_year_range",
+                "price_range",
+                "price_m2_range",
+                "area_range",
+            )
+        )
+        and ("districts" in excluded or not filters.get("districts"))
+    )
+
+    if mv_check_ok:
         try:
             mv_df = None
-            if len(props) == 1 and len(munis) == 1:
+            if "prefecture_code" in excluded and len(props) <= 1:
+                if not props:
+                    mv_df = run_query(
+                        """
+                        SELECT transaction_year, transaction_quarter
+                        FROM mv_prefecture_trends
+                        WHERE is_all_types = TRUE
+                          AND transaction_year BETWEEN %s AND %s
+                        ORDER BY transaction_year DESC, transaction_quarter DESC
+                        LIMIT 1
+                        """,
+                        (int(yr_lo), int(yr_hi)),
+                    )
+                else:
+                    mv_df = run_query(
+                        """
+                        SELECT transaction_year, transaction_quarter
+                        FROM mv_prefecture_trends
+                        WHERE is_all_types = FALSE
+                          AND property_type_raw = %s
+                          AND transaction_year BETWEEN %s AND %s
+                        ORDER BY transaction_year DESC, transaction_quarter DESC
+                        LIMIT 1
+                        """,
+                        (props[0], int(yr_lo), int(yr_hi)),
+                    )
+            elif pref and len(props) == 1 and len(munis) == 1:
                 mv_df = run_query(
                     """
-                    SELECT transaction_year, transaction_quarter, median_price_m2
+                    SELECT transaction_year, transaction_quarter
                     FROM mv_price_trends
                     WHERE prefecture_code = %s
                       AND municipality_code = %s
@@ -89,13 +147,14 @@ def get_latest_median_and_yoy(
                       AND property_type_key IS NOT NULL
                       AND transaction_year BETWEEN %s AND %s
                     ORDER BY transaction_year DESC, transaction_quarter DESC
+                    LIMIT 1
                     """,
-                    (pref, munis[0], props[0], int(yr_lo) - 1, int(yr_hi)),
+                    (pref, munis[0], props[0], int(yr_lo), int(yr_hi)),
                 )
-            elif len(props) == 1 and no_muni and not munis:
+            elif pref and len(props) == 1 and no_muni and not munis:
                 mv_df = run_query(
                     """
-                    SELECT transaction_year, transaction_quarter, median_price_m2
+                    SELECT transaction_year, transaction_quarter
                     FROM mv_price_trends
                     WHERE prefecture_code = %s
                       AND municipality_code IS NULL
@@ -103,95 +162,90 @@ def get_latest_median_and_yoy(
                       AND property_type_key IS NOT NULL
                       AND transaction_year BETWEEN %s AND %s
                     ORDER BY transaction_year DESC, transaction_quarter DESC
+                    LIMIT 1
                     """,
-                    (pref, props[0], int(yr_lo) - 1, int(yr_hi)),
+                    (pref, props[0], int(yr_lo), int(yr_hi)),
                 )
-            elif not munis and not no_muni and len(props) <= 1:
+            elif pref and not munis and not no_muni and len(props) <= 1:
                 if not props:
                     mv_df = run_query(
                         """
-                        SELECT transaction_year, transaction_quarter, median_price_m2
+                        SELECT transaction_year, transaction_quarter
                         FROM mv_prefecture_trends
                         WHERE prefecture_code = %s
                           AND is_all_types = TRUE
                           AND transaction_year BETWEEN %s AND %s
                         ORDER BY transaction_year DESC, transaction_quarter DESC
+                        LIMIT 1
                         """,
-                        (pref, int(yr_lo) - 1, int(yr_hi)),
+                        (pref, int(yr_lo), int(yr_hi)),
                     )
                 else:
                     mv_df = run_query(
                         """
-                        SELECT transaction_year, transaction_quarter, median_price_m2
+                        SELECT transaction_year, transaction_quarter
                         FROM mv_prefecture_trends
                         WHERE prefecture_code = %s
                           AND is_all_types = FALSE
                           AND property_type_raw = %s
                           AND transaction_year BETWEEN %s AND %s
                         ORDER BY transaction_year DESC, transaction_quarter DESC
+                        LIMIT 1
                         """,
-                        (pref, props[0], int(yr_lo) - 1, int(yr_hi)),
+                        (pref, props[0], int(yr_lo), int(yr_hi)),
                     )
 
             if mv_df is not None:
                 if mv_df.empty:
-                    return None, None, None, None, None
-                in_range = mv_df[mv_df["transaction_year"] >= int(yr_lo)]
-                if in_range.empty or pd.isna(in_range["median_price_m2"].iloc[0]):
-                    return None, None, None, None, None
-                latest_year = int(in_range["transaction_year"].iloc[0])
-                latest_quarter = int(in_range["transaction_quarter"].iloc[0])
-                cur_med = float(in_range["median_price_m2"].iloc[0])
-                prev_rows = mv_df[
-                    (mv_df["transaction_year"] == latest_year - 1)
-                    & (mv_df["transaction_quarter"] == latest_quarter)
-                ]
-                prev_med = (
-                    float(prev_rows["median_price_m2"].iloc[0])
-                    if not prev_rows.empty
-                    and pd.notna(prev_rows["median_price_m2"].iloc[0])
-                    and prev_rows["median_price_m2"].iloc[0]
-                    else None
-                )
-                yoy_pct = ((cur_med - prev_med) / prev_med * 100.0) if prev_med and prev_med > 0 else None
-                return cur_med, f"{latest_year} Q{latest_quarter}", latest_year, latest_quarter, yoy_pct
+                    return None, None
+                return int(mv_df["transaction_year"].iloc[0]), int(mv_df["transaction_quarter"].iloc[0])
         except (UndefinedTable, UndefinedColumn):
-            logger.warning("MV fast path unavailable in get_latest_median_and_yoy; falling back to transactions")
+            logger.warning("MV fast path unavailable in _resolve_latest_quarter; falling back to transactions")
 
-    conditions, params = build_where_conditions(filters, table_alias="t.")
+    conditions, params = build_where_conditions(filters, table_alias="t.", exclude=exclude)
     conditions.append("t.transaction_quarter IS NOT NULL")
-    where_sql = " WHERE " + " AND ".join(conditions)
-
     latest_sql = (
         f"SELECT t.transaction_year, t.transaction_quarter FROM transactions t "
-        f"{where_sql} AND t.transaction_quarter IS NOT NULL "
+        f"WHERE {' AND '.join(conditions)} "
         f"ORDER BY t.transaction_year DESC, t.transaction_quarter DESC NULLS LAST LIMIT 1"
     )
     latest_df = run_query(latest_sql, params)
     if latest_df.empty:
+        return None, None
+    return int(latest_df["transaction_year"].iloc[0]), int(latest_df["transaction_quarter"].iloc[0])
+
+
+def get_latest_median_and_yoy(
+    filters: Dict[str, Any],
+) -> Tuple[Optional[float], Optional[str], Optional[int], Optional[int], Optional[float]]:
+    """Get trailing-4-quarter (TTM) median unit price and YoY % vs prior 4 quarters."""
+    latest_year, latest_quarter = _resolve_latest_quarter(filters)
+    if latest_year is None or latest_quarter is None:
         return None, None, None, None, None
 
-    latest_year = int(latest_df["transaction_year"].iloc[0])
-    latest_quarter = int(latest_df["transaction_quarter"].iloc[0])
+    end_q = _to_q_idx(latest_year, latest_quarter)
+    cur_lo, cur_hi = end_q - 3, end_q
+    prev_lo, prev_hi = end_q - 7, end_q - 4
+    min_yr = _from_q_idx(prev_lo)[0]
 
-    # Build filters without year_range so we can compare (latest_year, latest_quarter) vs prior year
     no_year_conds, no_year_params = build_where_conditions(
         filters, table_alias="t.", exclude=("year_range",)
     )
-    no_year_conds.append("t.transaction_quarter = %s")
-    no_year_conds.append("t.transaction_year IN (%s, %s)")
-    no_year_params.extend([latest_quarter, latest_year, latest_year - 1])
+    no_year_conds.append("t.transaction_quarter IS NOT NULL")
+    no_year_conds.append("t.transaction_year BETWEEN %s AND %s")
+    no_year_params.extend([min_yr, latest_year])
 
+    q_expr = "(t.transaction_year * 4 + t.transaction_quarter - 1)"
     yoy_sql = f"""
         SELECT
             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                FILTER (WHERE t.transaction_year = %s) as cur_median,
+                FILTER (WHERE {q_expr} BETWEEN %s AND %s) as cur_median,
             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                FILTER (WHERE t.transaction_year = %s) as prev_median
+                FILTER (WHERE {q_expr} BETWEEN %s AND %s) as prev_median
         FROM transactions t
         WHERE {" AND ".join(no_year_conds)}
     """
-    yoy_params = [latest_year, latest_year - 1, *no_year_params]
+    yoy_params = [cur_lo, cur_hi, prev_lo, prev_hi, *no_year_params]
     res = run_query(yoy_sql, yoy_params)
     if res.empty or res["cur_median"].iloc[0] is None:
         return None, None, None, None, None
@@ -199,7 +253,7 @@ def get_latest_median_and_yoy(
     cur_med = float(res["cur_median"].iloc[0])
     prev_med = float(res["prev_median"].iloc[0]) if res["prev_median"].iloc[0] else None
     yoy_pct = ((cur_med - prev_med) / prev_med * 100.0) if prev_med and prev_med > 0 else None
-    return cur_med, f"{latest_year} Q{latest_quarter}", latest_year, latest_quarter, yoy_pct
+    return cur_med, _format_ttm_window(latest_year, latest_quarter), latest_year, latest_quarter, yoy_pct
 
 
 # =============================================================================
@@ -388,12 +442,23 @@ def get_scatter_data(
 # =============================================================================
 
 def get_area_comparison_data(filters: Dict[str, Any], latest_only: bool = False) -> pd.DataFrame:
-    """Municipality comparison within active prefecture respecting all non-muni/district filters."""
+    """Municipality comparison within active prefecture using consistent TTM YoY."""
+    end_yr, end_qtr = _resolve_latest_quarter(filters, exclude=("municipality_codes", "districts"))
+    if end_yr is None or end_qtr is None:
+        return pd.DataFrame()
+
+    end_q = _to_q_idx(end_yr, end_qtr)
+    cur_lo, cur_hi = end_q - 3, end_q
+    prev_lo, prev_hi = end_q - 7, end_q - 4
+    prev_min_yr = _from_q_idx(prev_lo)[0]
+    ttm_window = _format_ttm_window(end_yr, end_qtr)
+    ttm_prev_window = _format_ttm_window(*_from_q_idx(prev_hi))
+
     year_start, year_end = filters.get("year_range", (2005, 2026))
     pref = filters.get("prefecture_code")
     props = filters.get("property_types") or []
-    if latest_only and _has_no_advanced_filters(filters) and pref and len(props) == 1:
-        prev_year = year_end - 1
+    if latest_only and end_qtr == 4 and _has_no_advanced_filters(filters) and pref and len(props) == 1:
+        prev_year = end_yr - 1
         try:
             df = run_query(
                 """
@@ -414,84 +479,129 @@ def get_area_comparison_data(filters: Dict[str, Any], latest_only: bool = False)
                 ORDER BY median_price_m2 DESC NULLS LAST
                 """,
                 (
-                    year_end,
-                    year_end,
-                    year_end,
-                    year_end,
+                    end_yr,
+                    end_yr,
+                    end_yr,
+                    end_yr,
                     prev_year,
                     pref,
                     props[0],
-                    year_end,
+                    end_yr,
                     prev_year,
-                    year_end,
+                    end_yr,
                 ),
             )
             if not df.empty:
                 cur = pd.to_numeric(df["latest_median_m2"], errors="coerce")
                 prev = pd.to_numeric(df["prev_median_m2"], errors="coerce")
                 df["yoy_pct"] = ((cur - prev) / prev * 100.0).where(prev > 0)
+            df.attrs["ttm_window"] = ttm_window
+            df.attrs["ttm_prev_window"] = ttm_prev_window
             return df
         except (UndefinedTable, UndefinedColumn):
             logger.warning("mv_ward_stats unavailable in get_area_comparison_data; falling back to transactions")
 
-    effective_filters = dict(filters)
-    if latest_only:
-        effective_filters["year_range"] = (year_end, year_end)
-
     conditions, params = build_where_conditions(
-        effective_filters, table_alias="t.", exclude=("municipality_codes", "districts", "year_range")
+        filters, table_alias="t.", exclude=("municipality_codes", "districts", "year_range")
     )
-    prev_year = year_end - 1
-    conditions.append("t.transaction_year BETWEEN %s AND %s")
-    params.extend([min(effective_filters["year_range"][0], prev_year), year_end])
+    conditions.append("t.transaction_quarter IS NOT NULL")
+    q_expr = "(t.transaction_year * 4 + t.transaction_quarter - 1)"
 
-    query = f"""
-        SELECT
-            m.code as municipality_code,
-            COALESCE(m.name_en, m.name_ja) as name,
-            COUNT(*) FILTER (WHERE t.transaction_year BETWEEN %s AND %s) as transactions,
-            ROUND(AVG(t.unit_price) FILTER (WHERE t.transaction_year BETWEEN %s AND %s)) as avg_price_m2,
-            PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                FILTER (WHERE t.transaction_year BETWEEN %s AND %s)::INTEGER as median_price_m2,
-            PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                FILTER (WHERE t.transaction_year = %s)::INTEGER as latest_median_m2,
-            PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                FILTER (WHERE t.transaction_year = %s)::INTEGER as prev_median_m2
-        FROM transactions t
-        JOIN municipalities m ON t.municipality_code = m.code
-        WHERE {" AND ".join(conditions)}
-        GROUP BY m.code, m.name_en, m.name_ja
-        HAVING COUNT(*) FILTER (WHERE t.transaction_year BETWEEN %s AND %s) >= 5
-        ORDER BY median_price_m2 DESC NULLS LAST
-    """
-    yr_lo, yr_hi = effective_filters["year_range"]
-    full_params = [yr_lo, yr_hi, yr_lo, yr_hi, yr_lo, yr_hi, year_end, prev_year, *params, yr_lo, yr_hi]
-    df = run_query(query, full_params)
+    if latest_only:
+        conditions.append("t.transaction_year BETWEEN %s AND %s")
+        params.extend([prev_min_yr, end_yr])
+        query = f"""
+            SELECT
+                m.code as municipality_code,
+                COALESCE(m.name_en, m.name_ja) as name,
+                COUNT(*) FILTER (WHERE {q_expr} BETWEEN %s AND %s) as transactions,
+                ROUND(AVG(t.unit_price) FILTER (WHERE {q_expr} BETWEEN %s AND %s)) as avg_price_m2,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
+                    FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as median_price_m2,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
+                    FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as prev_median_m2
+            FROM transactions t
+            JOIN municipalities m ON t.municipality_code = m.code
+            WHERE {" AND ".join(conditions)}
+            GROUP BY m.code, m.name_en, m.name_ja
+            HAVING COUNT(*) FILTER (WHERE {q_expr} BETWEEN %s AND %s) >= 5
+            ORDER BY median_price_m2 DESC NULLS LAST
+        """
+        full_params = [
+            cur_lo, cur_hi, cur_lo, cur_hi, cur_lo, cur_hi,
+            prev_lo, prev_hi, *params, cur_lo, cur_hi,
+        ]
+        df = run_query(query, full_params)
+        if not df.empty:
+            df["latest_median_m2"] = df["median_price_m2"]
+    else:
+        conditions.append("t.transaction_year BETWEEN %s AND %s")
+        params.extend([min(year_start, prev_min_yr), max(year_end, end_yr)])
+        query = f"""
+            SELECT
+                m.code as municipality_code,
+                COALESCE(m.name_en, m.name_ja) as name,
+                COUNT(*) FILTER (WHERE t.transaction_year BETWEEN %s AND %s) as transactions,
+                ROUND(AVG(t.unit_price) FILTER (WHERE t.transaction_year BETWEEN %s AND %s)) as avg_price_m2,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
+                    FILTER (WHERE t.transaction_year BETWEEN %s AND %s)::INTEGER as median_price_m2,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
+                    FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as latest_median_m2,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
+                    FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as prev_median_m2
+            FROM transactions t
+            JOIN municipalities m ON t.municipality_code = m.code
+            WHERE {" AND ".join(conditions)}
+            GROUP BY m.code, m.name_en, m.name_ja
+            HAVING COUNT(*) FILTER (WHERE t.transaction_year BETWEEN %s AND %s) >= 5
+            ORDER BY median_price_m2 DESC NULLS LAST
+        """
+        full_params = [
+            year_start, year_end, year_start, year_end, year_start, year_end,
+            cur_lo, cur_hi, prev_lo, prev_hi, *params, year_start, year_end,
+        ]
+        df = run_query(query, full_params)
+
     if not df.empty:
         cur = pd.to_numeric(df["latest_median_m2"], errors="coerce")
         prev = pd.to_numeric(df["prev_median_m2"], errors="coerce")
         df["yoy_pct"] = ((cur - prev) / prev * 100.0).where(prev > 0)
+    df.attrs["ttm_window"] = ttm_window
+    df.attrs["ttm_prev_window"] = ttm_prev_window
     return df
 
 
 def get_prefecture_comparison_data(filters: Dict[str, Any], latest_only: bool = False) -> pd.DataFrame:
-    """All-Japan 47-prefecture comparison for the national choropleth."""
+    """All-Japan 47-prefecture comparison using consistent TTM YoY."""
+    end_yr, end_qtr = _resolve_latest_quarter(
+        filters, exclude=("prefecture_code", "municipality_codes", "districts")
+    )
+    if end_yr is None or end_qtr is None:
+        return pd.DataFrame()
+
+    end_q = _to_q_idx(end_yr, end_qtr)
+    cur_lo, cur_hi = end_q - 3, end_q
+    prev_lo, prev_hi = end_q - 7, end_q - 4
+    prev_min_yr = _from_q_idx(prev_lo)[0]
+    ttm_window = _format_ttm_window(end_yr, end_qtr)
+    ttm_prev_window = _format_ttm_window(*_from_q_idx(prev_hi))
+
     year_start, year_end = filters.get("year_range", (2005, 2026))
     props = filters.get("property_types") or []
-    if latest_only and _has_no_advanced_filters(filters) and len(props) <= 1:
-        prev_year = year_end - 1
+    if latest_only and end_qtr == 4 and _has_no_advanced_filters(filters) and len(props) <= 1:
+        prev_year = end_yr - 1
         try:
             prop_filter = "is_all_types = TRUE" if not props else "is_all_types = FALSE AND property_type_raw = %s"
             params: List[Any] = [
-                year_end,
-                year_end,
-                year_end,
-                year_end,
+                end_yr,
+                end_yr,
+                end_yr,
+                end_yr,
                 prev_year,
             ]
             if props:
                 params.append(props[0])
-            params.extend([year_end, prev_year, year_end])
+            params.extend([end_yr, prev_year, end_yr])
             df = run_query(
                 f"""
                 SELECT
@@ -515,47 +625,81 @@ def get_prefecture_comparison_data(filters: Dict[str, Any], latest_only: bool = 
                 cur = pd.to_numeric(df["latest_median_m2"], errors="coerce")
                 prev = pd.to_numeric(df["prev_median_m2"], errors="coerce")
                 df["yoy_pct"] = ((cur - prev) / prev * 100.0).where(prev > 0)
+            df.attrs["ttm_window"] = ttm_window
+            df.attrs["ttm_prev_window"] = ttm_prev_window
             return df
         except (UndefinedTable, UndefinedColumn):
             logger.warning("mv_prefecture_yearly unavailable in get_prefecture_comparison_data; falling back to transactions")
-
-    yr_lo = year_end if latest_only else year_start
-    yr_hi = year_end
-    prev_year = year_end - 1
 
     conditions, params = build_where_conditions(
         filters,
         table_alias="t.",
         exclude=("prefecture_code", "municipality_codes", "districts", "year_range"),
     )
-    conditions.append("t.transaction_year BETWEEN %s AND %s")
-    params.extend([min(yr_lo, prev_year), yr_hi])
+    conditions.append("t.transaction_quarter IS NOT NULL")
+    q_expr = "(t.transaction_year * 4 + t.transaction_quarter - 1)"
 
-    query = f"""
-        SELECT
-            p.code as prefecture_code,
-            p.name_en as name,
-            COUNT(*) FILTER (WHERE t.transaction_year BETWEEN %s AND %s) as transactions,
-            ROUND(AVG(t.unit_price) FILTER (WHERE t.transaction_year BETWEEN %s AND %s)) as avg_price_m2,
-            PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                FILTER (WHERE t.transaction_year BETWEEN %s AND %s)::INTEGER as median_price_m2,
-            PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                FILTER (WHERE t.transaction_year = %s)::INTEGER as latest_median_m2,
-            PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
-                FILTER (WHERE t.transaction_year = %s)::INTEGER as prev_median_m2
-        FROM transactions t
-        JOIN prefectures p ON t.prefecture_code = p.code
-        WHERE {" AND ".join(conditions)}
-        GROUP BY p.code, p.name_en
-        HAVING COUNT(*) FILTER (WHERE t.transaction_year BETWEEN %s AND %s) >= 10
-        ORDER BY median_price_m2 DESC NULLS LAST
-    """
-    full_params = [yr_lo, yr_hi, yr_lo, yr_hi, yr_lo, yr_hi, year_end, prev_year, *params, yr_lo, yr_hi]
-    df = run_query(query, full_params)
+    if latest_only:
+        conditions.append("t.transaction_year BETWEEN %s AND %s")
+        params.extend([prev_min_yr, end_yr])
+        query = f"""
+            SELECT
+                p.code as prefecture_code,
+                p.name_en as name,
+                COUNT(*) FILTER (WHERE {q_expr} BETWEEN %s AND %s) as transactions,
+                ROUND(AVG(t.unit_price) FILTER (WHERE {q_expr} BETWEEN %s AND %s)) as avg_price_m2,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
+                    FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as median_price_m2,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
+                    FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as prev_median_m2
+            FROM transactions t
+            JOIN prefectures p ON t.prefecture_code = p.code
+            WHERE {" AND ".join(conditions)}
+            GROUP BY p.code, p.name_en
+            HAVING COUNT(*) FILTER (WHERE {q_expr} BETWEEN %s AND %s) >= 10
+            ORDER BY median_price_m2 DESC NULLS LAST
+        """
+        full_params = [
+            cur_lo, cur_hi, cur_lo, cur_hi, cur_lo, cur_hi,
+            prev_lo, prev_hi, *params, cur_lo, cur_hi,
+        ]
+        df = run_query(query, full_params)
+        if not df.empty:
+            df["latest_median_m2"] = df["median_price_m2"]
+    else:
+        conditions.append("t.transaction_year BETWEEN %s AND %s")
+        params.extend([min(year_start, prev_min_yr), max(year_end, end_yr)])
+        query = f"""
+            SELECT
+                p.code as prefecture_code,
+                p.name_en as name,
+                COUNT(*) FILTER (WHERE t.transaction_year BETWEEN %s AND %s) as transactions,
+                ROUND(AVG(t.unit_price) FILTER (WHERE t.transaction_year BETWEEN %s AND %s)) as avg_price_m2,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
+                    FILTER (WHERE t.transaction_year BETWEEN %s AND %s)::INTEGER as median_price_m2,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
+                    FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as latest_median_m2,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)
+                    FILTER (WHERE {q_expr} BETWEEN %s AND %s)::INTEGER as prev_median_m2
+            FROM transactions t
+            JOIN prefectures p ON t.prefecture_code = p.code
+            WHERE {" AND ".join(conditions)}
+            GROUP BY p.code, p.name_en
+            HAVING COUNT(*) FILTER (WHERE t.transaction_year BETWEEN %s AND %s) >= 10
+            ORDER BY median_price_m2 DESC NULLS LAST
+        """
+        full_params = [
+            year_start, year_end, year_start, year_end, year_start, year_end,
+            cur_lo, cur_hi, prev_lo, prev_hi, *params, year_start, year_end,
+        ]
+        df = run_query(query, full_params)
+
     if not df.empty:
         cur = pd.to_numeric(df["latest_median_m2"], errors="coerce")
         prev = pd.to_numeric(df["prev_median_m2"], errors="coerce")
         df["yoy_pct"] = ((cur - prev) / prev * 100.0).where(prev > 0)
+    df.attrs["ttm_window"] = ttm_window
+    df.attrs["ttm_prev_window"] = ttm_prev_window
     return df
 
 

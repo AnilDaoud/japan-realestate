@@ -210,7 +210,7 @@ if current_tab_name in FILTER_DRIVEN_TABS:
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Matching Transactions", f"{transaction_count:,}")
     col2.metric(
-        f"Latest Median ({latest_period})",
+        f"Trailing 4Q ({latest_period})",
         format_price(
             latest_median_price,
             currency=currency,
@@ -222,7 +222,7 @@ if current_tab_name in FILTER_DRIVEN_TABS:
             is_unit_price=True,
         ),
         delta=f"{yoy_pct:+.1f}% YoY" if yoy_pct is not None else None,
-        help=f"Median price ({unit_label}) for {latest_period} vs same quarter 1 year earlier",
+        help=f"Median price ({unit_label}) over the trailing 4 quarters ({latest_period}) vs the prior 4 quarters",
     )
     col3.metric(
         f"Period Median ({year_range[0]}-{year_range[1]})",
