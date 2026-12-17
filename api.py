@@ -1,56 +1,105 @@
 """
 Japan Real Estate Analytics - FastAPI Backend
 ==============================================
-REST API for Japanese real estate transaction data.
+REST API and Streamable HTTP MCP server for Japanese real estate transaction data.
 
 Run: uvicorn api:app --reload --port 8000
 """
 
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.middleware.cors import CORSMiddleware
-import psycopg2
-from psycopg2.extras import RealDictCursor
+from contextlib import asynccontextmanager
 import os
-from typing import List, Optional, Dict, Any, Annotated
-from datetime import datetime
+import re
+import threading
 import time
+from datetime import datetime
+from typing import Annotated, Any, Callable, Dict, List, Literal, Optional
 
-# Import rate limiting middleware
+from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+import psycopg2
+from psycopg2 import InterfaceError, OperationalError
+from psycopg2.errors import QueryCanceled
+from psycopg2.extras import RealDictCursor
+from psycopg2.pool import ThreadedConnectionPool
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
 from api_security import add_rate_limit_middleware, logger
-
-# Import shared Area Snapshot SQL helpers (also used by the Streamlit tab)
+from mcp_server import TOOLS, handle_jsonrpc_message
 from snapshot_utils import (
+    CONDO_PROPERTY_TYPE,
     MAX_SNAPSHOT_MUNICIPALITIES,
     SNAPSHOT_DISTRICT_LIMIT_DEFAULT,
     SNAPSHOT_DISTRICT_LIMIT_MAX,
     SNAPSHOT_LOW_SAMPLE_COUNT,
-    CONDO_PROPERTY_TYPE,
-    parse_municipality_codes,
+    build_snapshot_district_query,
     build_snapshot_overall_query,
     build_snapshot_segment_query,
     build_snapshot_size_band_query,
-    build_snapshot_district_query,
     empty_snapshot_municipality,
+    parse_municipality_codes,
 )
 
 # =============================================================================
-# CONFIG
+# CONFIG & CONNECTION POOL
 # =============================================================================
 
 DATABASE_URL = os.environ.get(
     "DATABASE_URL",
-    "postgresql://localhost/mlit_realestate"
+    "postgresql://localhost/mlit_realestate",
 )
+STATEMENT_TIMEOUT_MS = int(os.environ.get("DB_STATEMENT_TIMEOUT_MS", "15000"))
+
+_pool_lock = threading.Lock()
+_db_pool: Optional[ThreadedConnectionPool] = None
+
+
+def _get_pool() -> ThreadedConnectionPool:
+    """Lazily initialize and return the thread-safe PostgreSQL connection pool."""
+    global _db_pool
+    if _db_pool is None:
+        with _pool_lock:
+            if _db_pool is None:
+                _db_pool = ThreadedConnectionPool(
+                    minconn=1,
+                    maxconn=10,
+                    dsn=DATABASE_URL,
+                    options=f"-c statement_timeout={STATEMENT_TIMEOUT_MS}",
+                )
+    return _db_pool
+
+
+def _close_pool() -> None:
+    global _db_pool
+    with _pool_lock:
+        if _db_pool is not None:
+            try:
+                _db_pool.closeall()
+            except Exception:
+                logger.exception("Error closing DB pool")
+            _db_pool = None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Pool is created lazily on first DB access so unit tests that monkeypatch
+    # run_query never attempt to open a real Postgres connection at startup.
+    yield
+    _close_pool()
+
 
 app = FastAPI(
     title="Japan Real Estate Analytics API",
-    description="REST API for exploring Japanese real estate transaction data (public, no authentication required)",
+    description=(
+        "REST API and MCP server for exploring Japanese real estate transaction "
+        "data (public, no authentication required)"
+    ),
     version="1.0.0",
     docs_url="/docs",
     redoc_url="/redoc",
+    lifespan=lifespan,
 )
 
-# Enable CORS
 allowed_origins = os.getenv("CORS_ORIGINS", "*").split(",")
 app.add_middleware(
     CORSMiddleware,
@@ -60,35 +109,89 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Add rate limiting middleware
 add_rate_limit_middleware(app)
 logger.info("Rate limiting middleware enabled")
 
+
+@app.middleware("http")
+async def cache_control_middleware(request: Request, call_next):
+    response = await call_next(request)
+    root_path = request.scope.get("root_path", "").rstrip("/")
+    if root_path and request.url.path == root_path:
+        route_path = "/"
+    elif root_path and request.url.path.startswith(root_path + "/"):
+        route_path = request.url.path[len(root_path):]
+    else:
+        route_path = request.url.path
+    if (
+        request.method == "GET"
+        and response.status_code == 200
+        and route_path not in {"/health", "/docs", "/redoc", "/openapi.json"}
+        and "cache-control" not in response.headers
+    ):
+        response.headers["Cache-Control"] = "public, max-age=3600"
+    return response
+
+
 # =============================================================================
-# CONSTANTS
+# CONSTANTS & TTL CACHE
 # =============================================================================
 
 TSUBO_TO_M2 = 3.30579
 M2_TO_TSUBO = 1 / TSUBO_TO_M2
 
+REFERENCE_CACHE_TTL = 3600
+_cache_lock = threading.Lock()
+_ttl_cache: Dict[str, tuple[float, Any]] = {}
+
+
+def _cached(key: str, loader: Callable[[], Any], ttl: int = REFERENCE_CACHE_TTL) -> Any:
+    now = time.time()
+    with _cache_lock:
+        entry = _ttl_cache.get(key)
+        if entry is not None and (now - entry[0]) < ttl:
+            return entry[1]
+    value = loader()
+    with _cache_lock:
+        _ttl_cache[key] = (time.time(), value)
+    return value
+
+
+def clear_api_cache() -> None:
+    """Clear in-process TTL cache (useful in tests)."""
+    with _cache_lock:
+        _ttl_cache.clear()
+
+
 # =============================================================================
 # FILTER HELPERS
 # =============================================================================
+
+_QUALITY_CONDITIONS = [
+    "unit_price IS NOT NULL",
+    "unit_price > 0",
+    "unit_price < 50000000",
+    "area_m2 IS NOT NULL",
+    "area_m2 > 0",
+    "area_m2 NOT IN (9999, 8888)",
+    "trade_price IS NOT NULL",
+    "trade_price >= 1000",
+]
+
+
+def quality_conditions(table_alias: str = "") -> List[str]:
+    """Return shared data-quality SQL guards matching the dashboard defaults."""
+    return [f"{table_alias}{cond}" for cond in _QUALITY_CONDITIONS]
+
 
 def parse_csv_values(
     value: Optional[str], valid_values: Optional[List[str]] = None
 ) -> Optional[List[str]]:
     """Parse a comma-separated parameter into a list of trimmed, non-empty values.
 
-    Returns None when the input is missing or contains no usable entries.
-
-    When ``valid_values`` is provided, the input is parsed by greedily matching
-    the longest valid label span at each position. This lets categorical labels
-    that themselves contain commas (e.g. ``"Pre-owned Condominiums, etc."``)
-    pass through intact while ordinary comma-separated multi-value filters keep
-    splitting as before. For example, ``"Pre-owned Condominiums, etc.,Pre-owned
-    House"`` correctly parses to ``["Pre-owned Condominiums, etc.",
-    "Pre-owned House"]``.
+    When ``valid_values`` is provided, greedily matches the longest valid label
+    span so labels containing commas (e.g. ``"Pre-owned Condominiums, etc."``)
+    stay intact.
     """
     if value is None:
         return None
@@ -99,12 +202,9 @@ def parse_csv_values(
         return values or None
     if stripped in valid_values:
         return [stripped]
-    # Greedy longest-match over the comma-separated tokens, but a valid label
-    # may itself contain commas. Sort candidate labels by length (descending)
-    # so the longest valid span wins at each position.
-    valid_set = set(valid_values)
+
     valid_sorted = sorted(valid_values, key=len, reverse=True)
-    values = []
+    values: List[str] = []
     remaining = stripped
     while remaining:
         remaining = remaining.strip()
@@ -113,34 +213,20 @@ def parse_csv_values(
         matched = False
         for label in valid_sorted:
             if remaining.startswith(label):
-                # Only accept a match when the remaining string is exactly the
-                # label, or the next character after the label is a comma. This
-                # avoids accepting arbitrary prefix matches like "<label>XYZ".
                 after = remaining[len(label):]
                 if after and not after.startswith(","):
                     continue
                 values.append(label)
-                remaining = after
-                # Consume a following comma separator if present.
-                if remaining.startswith(","):
-                    remaining = remaining[1:]
+                remaining = after[1:] if after.startswith(",") else after
                 matched = True
                 break
         if not matched:
-            # No valid label matched; fall back to a single plain token.
             token, _, rest = remaining.partition(",")
             token = token.strip()
             if token:
                 values.append(token)
             remaining = rest
     return values or None
-
-
-def normalized_text_expr(column: str) -> str:
-    """Return a SQL expression that normalizes a text column the same way the
-    ingestion path does: replace full-width spaces with normal spaces, trim,
-    and treat empty/whitespace-only results as NULL."""
-    return f"NULLIF(BTRIM(REPLACE({column}, '　', ' ')), '')"
 
 
 def build_filter_conditions(
@@ -162,13 +248,9 @@ def build_filter_conditions(
     unit_price_max: Optional[float] = None,
     table_alias: str = "",
 ) -> tuple:
-    """Build shared WHERE conditions and params for the analysis endpoints.
-
-    Returns a (conditions, params) tuple. ``table_alias`` (e.g. ``"t."``) is
-    prepended to column names when the query joins other tables.
-    """
-    conditions = []
-    params = []
+    """Build shared WHERE conditions and params using direct indexed comparisons."""
+    conditions: List[str] = []
+    params: List[Any] = []
 
     def col(name: str) -> str:
         return f"{table_alias}{name}"
@@ -184,17 +266,11 @@ def build_filter_conditions(
         (structures, "structure"),
         (floor_plans, "floor_plan"),
     ):
-        valid_values = None
-        if column == "property_type_raw" and value:
-            valid_values = get_property_types()
+        valid_values = get_property_types() if (column == "property_type_raw" and value) else None
         parsed = parse_csv_values(value, valid_values)
         if parsed:
-            if column == "municipality_code":
-                expr = col(column)
-            else:
-                expr = normalized_text_expr(col(column))
             placeholders = ",".join(["%s"] * len(parsed))
-            conditions.append(f"{expr} IN ({placeholders})")
+            conditions.append(f"{col(column)} IN ({placeholders})")
             params.extend(parsed)
 
     for value, column, operator in (
@@ -217,7 +293,6 @@ def build_filter_conditions(
 
 
 def build_where_clause(conditions: List[str]) -> str:
-    """Render a list of conditions into a SQL WHERE clause (or empty string)."""
     return " WHERE " + " AND ".join(conditions) if conditions else ""
 
 
@@ -226,23 +301,42 @@ def build_where_clause(conditions: List[str]) -> str:
 # =============================================================================
 
 def get_db_connection():
-    """Create a new database connection."""
+    """Create a standalone database connection (prefer run_query for pooled access)."""
     return psycopg2.connect(DATABASE_URL)
 
+
 def run_query(query: str, params: tuple = ()) -> List[Dict[str, Any]]:
-    """Execute a query and return results as list of dicts."""
-    conn = None
-    try:
-        conn = get_db_connection()
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(query, params)
-            results = [dict(row) for row in cur.fetchall()]
-        return results
-    except Exception as e:
-        raise HTTPException(status_code=500, detail="Database error")
-    finally:
-        if conn is not None:
-            conn.close()
+    """Execute a query using the connection pool and return results as list of dicts."""
+    pool = _get_pool()
+    for attempt in range(2):
+        conn = None
+        broken = False
+        try:
+            conn = pool.getconn()
+            conn.autocommit = True
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(query, params)
+                return [dict(row) for row in cur.fetchall()]
+        except QueryCanceled:
+            logger.exception("Database query timed out")
+            raise HTTPException(status_code=504, detail="Query timed out")
+        except (OperationalError, InterfaceError):
+            broken = True
+            if attempt == 0:
+                logger.warning("Stale DB connection encountered; retrying once")
+                continue
+            logger.exception("Database connection failed after retry")
+            raise HTTPException(status_code=500, detail="Database error")
+        except HTTPException:
+            raise
+        except Exception:
+            logger.exception("Database query failed")
+            raise HTTPException(status_code=500, detail="Database error")
+        finally:
+            if conn is not None:
+                pool.putconn(conn, close=broken)
+    raise HTTPException(status_code=500, detail="Database error")
+
 
 # =============================================================================
 # REFERENCE DATA ENDPOINTS
@@ -251,128 +345,138 @@ def run_query(query: str, params: tuple = ()) -> List[Dict[str, Any]]:
 @app.get("/prefectures")
 def get_prefectures():
     """Get all prefectures."""
-    query = """
-    SELECT code as prefecture_code, name_en as prefecture_name
-    FROM prefectures
-    ORDER BY name_en
-    """
-    results = run_query(query)
-    return results
+    def _load():
+        return run_query(
+            """
+            SELECT code as prefecture_code, name_en as prefecture_name
+            FROM prefectures
+            ORDER BY name_en
+            """
+        )
+    return _cached("prefectures", _load)
+
 
 @app.get("/municipalities")
 def get_municipalities(prefecture_code: str):
     """Get municipalities for a prefecture."""
-    query = """
-    SELECT code as municipality_code, name_en as municipality_name, prefecture_code
-    FROM municipalities
-    WHERE prefecture_code = %s
-    ORDER BY name_en
-    """
-    results = run_query(query, (prefecture_code,))
-    return results
+    def _load():
+        return run_query(
+            """
+            SELECT code as municipality_code,
+                   COALESCE(name_en, name_ja) as municipality_name,
+                   prefecture_code
+            FROM municipalities
+            WHERE prefecture_code = %s
+            ORDER BY municipality_name
+            """,
+            (prefecture_code,),
+        )
+    return _cached(f"municipalities:{prefecture_code}", _load)
+
 
 @app.get("/districts")
 def get_districts(municipality_codes: str):
     """Get districts for municipalities (comma-separated codes)."""
-    codes = tuple(municipality_codes.split(","))
+    codes = tuple(c.strip() for c in municipality_codes.split(",") if c.strip())
+    if not codes:
+        raise HTTPException(status_code=400, detail="municipality_codes is required")
     placeholders = ",".join(["%s"] * len(codes))
     query = f"""
-    SELECT DISTINCT {normalized_text_expr("t.district_name")} as district_name, t.municipality_code, m.name_en as municipality_name
+    SELECT DISTINCT t.district_name as district_name,
+           t.municipality_code,
+           COALESCE(m.name_en, m.name_ja) as municipality_name
     FROM transactions t
     JOIN municipalities m ON m.code = t.municipality_code
     WHERE t.municipality_code IN ({placeholders})
-      AND {normalized_text_expr("t.district_name")} IS NOT NULL
+      AND t.district_name IS NOT NULL
+      AND t.district_name != ''
     ORDER BY district_name
     """
-    results = run_query(query, codes)
-    return results
+    return run_query(query, codes)
 
-# TTL for the cached property-type reference values (seconds). Keeps per-request
-# filtering free of a DB roundtrip while letting newly ingested labels eventually
-# be picked up without a process restart.
-PROPERTY_TYPES_CACHE_TTL = 3600
 
-_property_types_cache: Dict[str, Any] = {"timestamp": 0.0, "values": None}
+def _get_filter_option_values(filter_type: str, fallback_column: str) -> List[str]:
+    def _load():
+        try:
+            rows = run_query(
+                "SELECT name FROM mv_filter_options WHERE filter_type = %s AND name IS NOT NULL AND name != '' ORDER BY name",
+                (filter_type,),
+            )
+            if rows:
+                return [r["name"] for r in rows]
+        except Exception:
+            logger.warning("mv_filter_options unavailable for %s; falling back to transactions", filter_type)
+        rows = run_query(
+            f"""
+            SELECT DISTINCT {fallback_column} as val
+            FROM transactions
+            WHERE {fallback_column} IS NOT NULL AND {fallback_column} != ''
+            ORDER BY val
+            """
+        )
+        return [r["val"] for r in rows if r["val"]]
+    return _cached(f"filter_option:{filter_type}", _load)
 
 
 @app.get("/property-types")
 def get_property_types():
-    """Get all property types.
+    """Get all property types (cached, backed by mv_filter_options)."""
+    return _get_filter_option_values("property_type", "property_type_raw")
 
-    Cached at module level so per-request filtering of ``property_types`` does
-    not add a DB roundtrip. The cache refreshes periodically (``PROPERTY_TYPES_
-    CACHE_TTL``) so newly ingested labels are eventually picked up without a
-    process restart.
-    """
-    now = time.time()
-    if (
-        _property_types_cache["values"] is not None
-        and now - _property_types_cache["timestamp"] < PROPERTY_TYPES_CACHE_TTL
-    ):
-        return _property_types_cache["values"]
-    query = """
-    SELECT DISTINCT NULLIF(BTRIM(REPLACE(property_type_raw, '　', ' ')), '') as property_type_raw
-    FROM transactions
-    WHERE property_type_raw IS NOT NULL
-      AND NULLIF(BTRIM(REPLACE(property_type_raw, '　', ' ')), '') IS NOT NULL
-    ORDER BY property_type_raw
-    """
-    results = run_query(query)
-    values = [r["property_type_raw"] for r in results if r["property_type_raw"]]
-    _property_types_cache["timestamp"] = now
-    _property_types_cache["values"] = values
-    return values
 
 @app.get("/structures")
 def get_structures():
-    """Get all building structure types."""
-    query = """
-    SELECT DISTINCT NULLIF(BTRIM(REPLACE(structure, '　', ' ')), '') as structure
-    FROM transactions
-    WHERE structure IS NOT NULL
-      AND NULLIF(BTRIM(REPLACE(structure, '　', ' ')), '') IS NOT NULL
-    ORDER BY structure
-    """
-    results = run_query(query)
-    return [r["structure"] for r in results if r["structure"]]
+    """Get all building structure types (cached, backed by mv_filter_options)."""
+    return _get_filter_option_values("structure", "structure")
+
 
 @app.get("/floor-plans")
 def get_floor_plans():
-    """Get all floor plan types."""
-    query = """
-    SELECT DISTINCT NULLIF(BTRIM(REPLACE(floor_plan, '　', ' ')), '') as floor_plan
-    FROM transactions
-    WHERE floor_plan IS NOT NULL
-      AND NULLIF(BTRIM(REPLACE(floor_plan, '　', ' ')), '') IS NOT NULL
-    ORDER BY floor_plan
-    """
-    results = run_query(query)
-    return [r["floor_plan"] for r in results if r["floor_plan"]]
+    """Get all floor plan types (cached, backed by mv_filter_options)."""
+    return _get_filter_option_values("floor_plan", "floor_plan")
+
 
 @app.get("/year-range")
 def get_year_range():
-    """Get min/max transaction years."""
-    query = """
-    SELECT MIN(transaction_year) as min_year, MAX(transaction_year) as max_year
-    FROM transactions
-    """
-    results = run_query(query)
-    if results:
-        return results[0]
-    return {"min_year": None, "max_year": None}
+    """Get min/max transaction years (cached, backed by mv_year_ranges)."""
+    def _load():
+        try:
+            rows = run_query(
+                "SELECT min_transaction_year as min_year, max_transaction_year as max_year FROM mv_year_ranges"
+            )
+            if rows and rows[0].get("min_year") is not None:
+                return rows[0]
+        except Exception:
+            logger.warning("mv_year_ranges unavailable; falling back to transactions")
+        rows = run_query(
+            "SELECT MIN(transaction_year) as min_year, MAX(transaction_year) as max_year FROM transactions"
+        )
+        return rows[0] if rows else {"min_year": None, "max_year": None}
+    return _cached("year_range", _load)
+
 
 @app.get("/building-year-range")
 def get_building_year_range():
-    """Get min/max building years."""
-    query = """
-    SELECT MIN(building_year) as min_year, MAX(building_year) as max_year
-    FROM transactions
-    WHERE building_year IS NOT NULL
-    """
-    results = run_query(query)
-    if results:
-        return results[0]
-    return {"min_year": None, "max_year": None}
+    """Get min/max building years (cached, backed by mv_year_ranges)."""
+    def _load():
+        try:
+            rows = run_query(
+                "SELECT min_building_year as min_year, max_building_year as max_year FROM mv_year_ranges"
+            )
+            if rows and rows[0].get("min_year") is not None:
+                return rows[0]
+        except Exception:
+            logger.warning("mv_year_ranges unavailable; falling back to transactions")
+        rows = run_query(
+            """
+            SELECT MIN(building_year) as min_year, MAX(building_year) as max_year
+            FROM transactions
+            WHERE building_year IS NOT NULL AND building_year > 1900
+            """
+        )
+        return rows[0] if rows else {"min_year": None, "max_year": None}
+    return _cached("building_year_range", _load)
+
 
 # =============================================================================
 # STATISTICS ENDPOINTS
@@ -381,35 +485,63 @@ def get_building_year_range():
 @app.get("/stats")
 def get_db_stats():
     """Get database statistics by year and quarter."""
-    query = """
-    SELECT
-        transaction_year,
-        transaction_quarter,
-        COUNT(*) as count
-    FROM transactions
-    GROUP BY transaction_year, transaction_quarter
-    ORDER BY transaction_year DESC, transaction_quarter DESC
-    """
-    results = run_query(query)
-    return results
+    def _load():
+        try:
+            rows = run_query(
+                """
+                SELECT transaction_year, transaction_quarter, count
+                FROM mv_quarterly_counts
+                ORDER BY transaction_year DESC, transaction_quarter DESC NULLS LAST
+                """
+            )
+            if rows:
+                return rows
+        except Exception:
+            logger.warning("mv_quarterly_counts unavailable; falling back to transactions")
+        return run_query(
+            """
+            SELECT transaction_year, transaction_quarter, COUNT(*) as count
+            FROM transactions
+            GROUP BY transaction_year, transaction_quarter
+            ORDER BY transaction_year DESC, transaction_quarter DESC NULLS LAST
+            """
+        )
+    return _cached("stats", _load)
+
 
 @app.get("/stats/summary")
 def get_stats_summary():
     """Get overall database statistics."""
-    query = """
-    SELECT
-        COUNT(*) as total_records,
-        COUNT(DISTINCT prefecture_code) as prefectures,
-        COUNT(DISTINCT municipality_code) as municipalities,
-        COUNT(DISTINCT district_name) as districts,
-        MIN(transaction_year) as earliest_year,
-        MAX(transaction_year) as latest_year,
-        MIN(transaction_quarter) as earliest_quarter,
-        MAX(transaction_quarter) as latest_quarter
-    FROM transactions
-    """
-    results = run_query(query)
-    return results[0] if results else {}
+    def _load():
+        try:
+            rows = run_query(
+                """
+                SELECT total_records, prefectures, municipalities, districts,
+                       earliest_year, latest_year, earliest_quarter, latest_quarter
+                FROM mv_db_summary
+                """
+            )
+            if rows and rows[0].get("total_records"):
+                return rows[0]
+        except Exception:
+            logger.warning("mv_db_summary unavailable; falling back to transactions")
+        rows = run_query(
+            """
+            SELECT
+                COUNT(*) as total_records,
+                COUNT(DISTINCT prefecture_code) as prefectures,
+                COUNT(DISTINCT municipality_code) as municipalities,
+                COUNT(DISTINCT NULLIF(district_name, '')) as districts,
+                MIN(transaction_year) as earliest_year,
+                MAX(transaction_year) as latest_year,
+                MIN(transaction_quarter) as earliest_quarter,
+                MAX(transaction_quarter) as latest_quarter
+            FROM transactions
+            """
+        )
+        return rows[0] if rows else {}
+    return _cached("stats_summary", _load)
+
 
 # =============================================================================
 # TRANSACTION QUERY ENDPOINTS
@@ -473,6 +605,7 @@ def get_transactions(
     results = run_query(query, tuple(params))
     return {"count": len(results), "data": results, "limit": limit, "offset": offset}
 
+
 # =============================================================================
 # PRICE ANALYSIS ENDPOINTS
 # =============================================================================
@@ -516,7 +649,7 @@ def get_price_trends(
         unit_price_min=unit_price_min,
         unit_price_max=unit_price_max,
     )
-
+    conditions.extend(quality_conditions())
     where_clause = build_where_clause(conditions)
 
     if frequency == "Quarterly":
@@ -535,16 +668,16 @@ def get_price_trends(
         COUNT(*) as volume,
         AVG(trade_price) as avg_price,
         PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY trade_price) as median_price,
-        AVG(CASE WHEN area_m2 > 0 THEN trade_price / area_m2 ELSE NULL END) as avg_unit_price,
-        PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY CASE WHEN area_m2 > 0 THEN trade_price / area_m2 ELSE NULL END) as median_unit_price
+        AVG(unit_price) as avg_unit_price,
+        PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY unit_price) as median_unit_price
     FROM transactions
     {where_clause}
     GROUP BY {group_by}
     ORDER BY {order_by}
     """
 
-    results = run_query(query, tuple(params))
-    return results
+    return run_query(query, tuple(params))
+
 
 @app.get("/median-price")
 def get_median_price(
@@ -565,7 +698,7 @@ def get_median_price(
     unit_price_min: Optional[float] = None,
     unit_price_max: Optional[float] = None,
 ):
-    """Get latest median price for an area."""
+    """Get median price for an area."""
     conditions, params = build_filter_conditions(
         prefecture_code=prefecture_code,
         municipality_codes=municipality_codes,
@@ -584,13 +717,13 @@ def get_median_price(
         unit_price_min=unit_price_min,
         unit_price_max=unit_price_max,
     )
-
+    conditions.extend(quality_conditions())
     where_clause = build_where_clause(conditions)
 
     query = f"""
     SELECT
         PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY trade_price) as median_price,
-        PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY CASE WHEN area_m2 > 0 THEN trade_price / area_m2 ELSE NULL END) as median_unit_price,
+        PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY unit_price) as median_unit_price,
         AVG(trade_price) as avg_price,
         COUNT(*) as transaction_count
     FROM transactions
@@ -599,6 +732,7 @@ def get_median_price(
 
     results = run_query(query, tuple(params))
     return results[0] if results else {}
+
 
 @app.get("/price-by-district")
 def get_price_by_district(
@@ -642,28 +776,28 @@ def get_price_by_district(
         unit_price_max=unit_price_max,
         table_alias="t.",
     )
-
+    conditions.extend(quality_conditions("t."))
     where_clause = build_where_clause(conditions)
 
     query = f"""
     SELECT
         t.district_name,
-        m.name_en as municipality_name,
+        COALESCE(m.name_en, m.name_ja) as municipality_name,
         COUNT(*) as transaction_count,
         PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.trade_price) as median_price,
-        PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY CASE WHEN t.area_m2 > 0 THEN t.trade_price / t.area_m2 ELSE NULL END) as median_unit_price,
+        PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price) as median_unit_price,
         AVG(t.trade_price) as avg_price
     FROM transactions t
     JOIN municipalities m ON m.code = t.municipality_code
     {where_clause}
-    GROUP BY t.district_name, m.name_en
+    GROUP BY t.district_name, COALESCE(m.name_en, m.name_ja)
     ORDER BY median_price DESC NULLS LAST
     LIMIT %s
     """
     params.append(limit)
 
-    results = run_query(query, tuple(params))
-    return results
+    return run_query(query, tuple(params))
+
 
 @app.get("/area-snapshot")
 def get_area_snapshot(
@@ -685,15 +819,7 @@ def get_area_snapshot(
     unit_price_max: Optional[float] = None,
     district_limit: Annotated[int, Query(le=SNAPSHOT_DISTRICT_LIMIT_MAX)] = SNAPSHOT_DISTRICT_LIMIT_DEFAULT,
 ):
-    """Get a one-stop Area Snapshot for up to 3 municipalities.
-
-    Returns p25/p50/p75/p90 distributions for total price and unit price
-    (JPY, JPY/m2) per municipality, broken down by property segment and condo
-    size band, plus top districts ranked by median unit price. ``municipality_codes``
-    is required: comma-separated 1-5 digit codes, 1-3 values (e.g. ``47201``
-    for Naha City). Groups under ``low_sample_threshold`` transactions should
-    be treated as low-sample by clients.
-    """
+    """Get a one-stop Area Snapshot for up to 3 municipalities."""
     try:
         codes = parse_municipality_codes(municipality_codes)
     except ValueError as e:
@@ -701,8 +827,6 @@ def get_area_snapshot(
 
     district_limit = max(1, min(district_limit, SNAPSHOT_DISTRICT_LIMIT_MAX))
 
-    # Reuse the shared filter contract. municipality_codes is consumed by the
-    # snapshot builders themselves, so it is not passed here.
     conditions, params = build_filter_conditions(
         prefecture_code=prefecture_code,
         districts=districts,
@@ -725,28 +849,29 @@ def get_area_snapshot(
     extra_params = params or None
 
     overall_query, overall_params = build_snapshot_overall_query(
-        codes, extra_conditions, extra_params)
+        codes, extra_conditions, extra_params
+    )
     overall = run_query(overall_query, tuple(overall_params))
 
     segment_query, segment_params = build_snapshot_segment_query(
-        codes, extra_conditions, extra_params)
+        codes, extra_conditions, extra_params
+    )
     segments = run_query(segment_query, tuple(segment_params))
 
     band_query, band_params = build_snapshot_size_band_query(
-        codes, extra_conditions, extra_params)
+        codes, extra_conditions, extra_params
+    )
     size_bands = run_query(band_query, tuple(band_params))
 
     district_query, district_params = build_snapshot_district_query(
-        codes, district_limit, extra_conditions, extra_params)
+        codes, district_limit, extra_conditions, extra_params
+    )
     top_districts = run_query(district_query, tuple(district_params))
 
-    # Nest segments / size bands under their municipality so clients get one
-    # entry per compared area. Municipalities with no matching transactions
-    # still appear (empty breakdowns) so callers can show "no data" per area.
-    # The empty entries carry the SAME keys as populated rows (percentiles are
-    # None, lists empty), so the response schema is stable either way.
-    by_municipality = {row["municipality_code"]: {**row, "segments": [], "size_bands": []}
-                       for row in overall}
+    by_municipality = {
+        row["municipality_code"]: {**row, "segments": [], "size_bands": []}
+        for row in overall
+    }
     for code in codes:
         by_municipality.setdefault(code, empty_snapshot_municipality(code))
     for row in segments:
@@ -769,6 +894,149 @@ def get_area_snapshot(
         "top_districts": top_districts,
     }
 
+
+_MUNI_CODE_RE = re.compile(r"^\d{1,5}$")
+
+
+@app.get("/valuation")
+def get_valuation(
+    municipality_code: str,
+    area_m2: Annotated[float, Query(gt=0, le=5000)],
+    property_type: str = CONDO_PROPERTY_TYPE,
+    building_year: Optional[int] = None,
+    floor_plan: Optional[str] = None,
+    district_name: Optional[str] = None,
+    listing_price: Optional[Annotated[float, Query(gt=0)]] = None,
+):
+    """Estimate market value (p25/p50/p75) from recent comparable sales."""
+    code = municipality_code.strip()
+    if not _MUNI_CODE_RE.match(code):
+        raise HTTPException(status_code=400, detail="Invalid municipality_code (expected 1-5 digits)")
+
+    yr_info = get_year_range()
+    max_year = yr_info.get("max_year") or datetime.now().year
+    min_year = max_year - 3
+
+    conditions = [
+        "t.municipality_code = %s",
+        "t.property_type_raw = %s",
+        "t.transaction_year >= %s",
+        "t.area_m2 BETWEEN %s AND %s",
+        *quality_conditions("t."),
+    ]
+    params: List[Any] = [code, property_type, min_year, area_m2 * 0.7, area_m2 * 1.3]
+
+    if building_year is not None:
+        age = max_year - building_year
+        conditions.append("t.building_year IS NOT NULL")
+        conditions.append("(t.transaction_year - t.building_year) BETWEEN %s AND %s")
+        params.extend([max(0, age - 10), age + 10])
+
+    if floor_plan:
+        conditions.append("t.floor_plan = %s")
+        params.append(floor_plan.strip())
+
+    if district_name:
+        conditions.append("t.district_name ILIKE %s")
+        params.append(f"%{district_name.strip()}%")
+
+    where_sql = " WHERE " + " AND ".join(conditions)
+
+    summary_query = f"""
+    WITH stats AS (
+        SELECT
+            COUNT(*) as comparable_count,
+            PERCENTILE_CONT(ARRAY[0.25, 0.5, 0.75]) WITHIN GROUP (ORDER BY t.unit_price) as up
+        FROM transactions t
+        {where_sql}
+    )
+    SELECT
+        comparable_count,
+        up[1]::BIGINT as unit_price_p25,
+        up[2]::BIGINT as unit_price_p50,
+        up[3]::BIGINT as unit_price_p75
+    FROM stats
+    """
+    summary_rows = run_query(summary_query, tuple(params))
+    summary = summary_rows[0] if summary_rows else {"comparable_count": 0}
+    count = summary.get("comparable_count") or 0
+
+    if count == 0:
+        return {
+            "municipality_code": code,
+            "property_type": property_type,
+            "area_m2": area_m2,
+            "comparable_count": 0,
+            "estimated_value": None,
+            "low_estimate": None,
+            "high_estimate": None,
+            "comparables": [],
+        }
+
+    p25 = summary["unit_price_p25"]
+    p50 = summary["unit_price_p50"]
+    p75 = summary["unit_price_p75"]
+    est = round(p50 * area_m2)
+    low = round(p25 * area_m2)
+    high = round(p75 * area_m2)
+
+    recent_query = f"""
+    SELECT
+        t.transaction_year,
+        t.transaction_quarter,
+        t.district_name,
+        t.trade_price,
+        t.unit_price,
+        t.area_m2,
+        t.building_year,
+        t.floor_plan,
+        t.structure
+    FROM transactions t
+    {where_sql}
+    ORDER BY t.transaction_year DESC, t.transaction_quarter DESC, t.id DESC
+    LIMIT 10
+    """
+    comparables = run_query(recent_query, tuple(params))
+
+    payload: Dict[str, Any] = {
+        "municipality_code": code,
+        "property_type": property_type,
+        "area_m2": area_m2,
+        "year_window": [min_year, max_year],
+        "comparable_count": count,
+        "unit_price_p25": p25,
+        "unit_price_p50": p50,
+        "unit_price_p75": p75,
+        "low_estimate": low,
+        "estimated_value": est,
+        "high_estimate": high,
+        "comparables": comparables,
+    }
+
+    if listing_price is not None and est > 0:
+        diff = listing_price - est
+        diff_pct = (diff / est) * 100.0
+        if diff_pct < -15:
+            verdict = "UNDERPRICED"
+        elif diff_pct < -5:
+            verdict = "GOOD VALUE"
+        elif diff_pct < 5:
+            verdict = "FAIR PRICE"
+        elif diff_pct < 15:
+            verdict = "ABOVE MARKET"
+        else:
+            verdict = "OVERPRICED"
+        payload["listing_analysis"] = {
+            "listing_price": listing_price,
+            "listing_unit_price": round(listing_price / area_m2),
+            "price_diff": round(diff),
+            "price_diff_pct": round(diff_pct, 1),
+            "verdict": verdict,
+        }
+
+    return payload
+
+
 # =============================================================================
 # HEALTH CHECK
 # =============================================================================
@@ -777,82 +1045,191 @@ def get_area_snapshot(
 def health_check():
     """Health check endpoint."""
     try:
-        conn = get_db_connection()
-        with conn.cursor() as cur:
-            cur.execute("SELECT 1")
-        conn.close()
+        run_query("SELECT 1 as ok")
         return {"status": "healthy", "timestamp": datetime.now().isoformat()}
-    except Exception as e:
+    except Exception:
         raise HTTPException(status_code=503, detail="Database connection failed")
+
 
 # =============================================================================
 # MCP (MODEL CONTEXT PROTOCOL) ENDPOINTS
 # =============================================================================
 
+class _BaseFilterArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prefecture_code: Optional[str] = None
+    municipality_codes: Optional[str] = None
+    districts: Optional[str] = None
+    property_types: Optional[str] = None
+    structures: Optional[str] = None
+    floor_plans: Optional[str] = None
+    year_min: Optional[int] = None
+    year_max: Optional[int] = None
+    price_min: Optional[float] = None
+    price_max: Optional[float] = None
+    area_min: Optional[float] = None
+    area_max: Optional[float] = None
+    building_year_min: Optional[int] = None
+    building_year_max: Optional[int] = None
+    unit_price_min: Optional[float] = None
+    unit_price_max: Optional[float] = None
+
+
+class _SearchTransactionsArgs(_BaseFilterArgs):
+    limit: int = Field(default=1000, ge=1, le=10000)
+    offset: int = Field(default=0, ge=0)
+
+
+class _PriceTrendsArgs(_BaseFilterArgs):
+    frequency: Literal["Quarterly", "Yearly"] = "Quarterly"
+
+
+class _DistrictPricesArgs(_BaseFilterArgs):
+    limit: int = Field(default=50, ge=1, le=500)
+
+
+class _AreaSnapshotArgs(_BaseFilterArgs):
+    municipality_codes: str
+    district_limit: int = Field(default=SNAPSHOT_DISTRICT_LIMIT_DEFAULT, ge=1, le=SNAPSHOT_DISTRICT_LIMIT_MAX)
+
+
+class _ValuationArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    municipality_code: str
+    area_m2: float = Field(gt=0, le=5000)
+    property_type: str = CONDO_PROPERTY_TYPE
+    building_year: Optional[int] = None
+    floor_plan: Optional[str] = None
+    district_name: Optional[str] = None
+    listing_price: Optional[float] = Field(default=None, gt=0)
+
+
+class _PrefectureArg(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    prefecture_code: str
+
+
+class _MunicipalitiesArg(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    municipality_codes: str
+
+
+class _EmptyArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+def _dispatch_mcp_tool(tool_name: str, params: Dict[str, Any]) -> Any:
+    """Validate tool parameters via Pydantic and execute the corresponding handler."""
+    try:
+        if tool_name == "search_transactions":
+            args = _SearchTransactionsArgs(**params)
+            return get_transactions(**args.model_dump())
+        if tool_name == "get_price_trends":
+            args = _PriceTrendsArgs(**params)
+            return get_price_trends(**args.model_dump())
+        if tool_name == "get_district_prices":
+            args = _DistrictPricesArgs(**params)
+            return get_price_by_district(**args.model_dump())
+        if tool_name == "get_median_price":
+            args = _BaseFilterArgs(**params)
+            return get_median_price(**args.model_dump())
+        if tool_name == "get_area_snapshot":
+            args = _AreaSnapshotArgs(**params)
+            return get_area_snapshot(**args.model_dump())
+        if tool_name == "estimate_property_value":
+            args = _ValuationArgs(**params)
+            return get_valuation(**args.model_dump())
+        if tool_name == "list_prefectures":
+            _EmptyArgs(**params)
+            return get_prefectures()
+        if tool_name == "list_municipalities":
+            args = _PrefectureArg(**params)
+            return get_municipalities(**args.model_dump())
+        if tool_name == "list_districts":
+            args = _MunicipalitiesArg(**params)
+            return get_districts(**args.model_dump())
+        if tool_name == "list_property_types":
+            _EmptyArgs(**params)
+            return get_property_types()
+        if tool_name == "list_structures":
+            _EmptyArgs(**params)
+            return get_structures()
+        if tool_name == "list_floor_plans":
+            _EmptyArgs(**params)
+            return get_floor_plans()
+        if tool_name == "get_statistics":
+            _EmptyArgs(**params)
+            return get_stats_summary()
+    except ValidationError as exc:
+        raise ValueError(f"Invalid parameters: {exc.errors()[0]['msg']}") from exc
+
+    raise KeyError(tool_name)
+
+
+@app.post("/mcp")
+@app.post("/mcp/")
+def mcp_jsonrpc_endpoint(payload: Any = Body(...)):
+    """Standards-compliant MCP Streamable HTTP JSON-RPC 2.0 endpoint."""
+    response_body = handle_jsonrpc_message(payload, _dispatch_mcp_tool)
+    if response_body is None:
+        return Response(status_code=202)
+    return JSONResponse(content=response_body)
+
+
 @app.get("/mcp/tools")
 def get_mcp_tools():
     """Get list of available MCP tools for AI agents."""
-    from mcp_server import TOOLS
     return {
         "tools": TOOLS,
-        "description": "MCP tools for querying Japanese real estate data"
+        "description": "MCP tools for querying Japanese real estate data",
     }
+
 
 @app.post("/mcp/call/{tool_name}")
-def call_mcp_tool(tool_name: str, params: dict = None):
-    """
-    Execute an MCP tool with given parameters.
-
-    Example:
-    POST /mcp/call/search_transactions
-    {
-        "prefecture_code": "13",
-        "property_types": "Pre-owned Condominiums, etc.",
-        "price_max": 50000000,
-        "limit": 10
-    }
-    """
+def call_mcp_tool(tool_name: str, params: Optional[Dict[str, Any]] = None):
+    """Execute an MCP tool with validated parameters (legacy REST shortcut)."""
     if params is None:
         params = {}
-
-    # Route to appropriate endpoint based on tool name
     try:
-        if tool_name == "search_transactions":
-            return get_transactions(**params)
-        elif tool_name == "get_price_trends":
-            return get_price_trends(**params)
-        elif tool_name == "get_district_prices":
-            return get_price_by_district(**params)
-        elif tool_name == "get_median_price":
-            return get_median_price(**params)
-        elif tool_name == "get_area_snapshot":
-            return get_area_snapshot(**params)
-        elif tool_name == "list_prefectures":
-            return get_prefectures()
-        elif tool_name == "list_municipalities":
-            return get_municipalities(prefecture_code=params.get("prefecture_code"))
-        elif tool_name == "list_property_types":
-            return get_property_types()
-        elif tool_name == "get_statistics":
-            return get_stats_summary()
-        else:
-            raise HTTPException(status_code=404, detail=f"Unknown tool: {tool_name}")
-    except TypeError as e:
-        raise HTTPException(status_code=400, detail=f"Invalid parameters: {str(e)}")
+        return _dispatch_mcp_tool(tool_name, params)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Unknown tool: {tool_name}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
 
 @app.get("/")
 def root():
-    """API root - documentation redirect."""
+    """API root - documentation and available endpoints."""
     return {
         "name": "Japan Real Estate Analytics API",
         "version": "1.0.0",
         "docs": "/docs",
+        "mcp_endpoint": "/mcp",
         "mcp_tools": "/mcp/tools",
         "endpoints": {
-            "reference_data": ["/prefectures", "/municipalities", "/districts", "/property-types", "/structures", "/floor-plans", "/year-range", "/building-year-range"],
+            "reference_data": [
+                "/prefectures",
+                "/municipalities",
+                "/districts",
+                "/property-types",
+                "/structures",
+                "/floor-plans",
+                "/year-range",
+                "/building-year-range",
+            ],
             "statistics": ["/stats", "/stats/summary"],
-            "transactions": ["/transactions", "/price-trends", "/median-price", "/price-by-district", "/area-snapshot"],
-            "mcp": ["/mcp/tools", "/mcp/call/{tool_name}"],
-            "health": ["/health"]
-        }
+            "transactions": [
+                "/transactions",
+                "/price-trends",
+                "/median-price",
+                "/price-by-district",
+                "/area-snapshot",
+                "/valuation",
+            ],
+            "mcp": ["/mcp", "/mcp/tools", "/mcp/call/{tool_name}"],
+            "health": ["/health"],
+        },
     }

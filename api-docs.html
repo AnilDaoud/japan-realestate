@@ -192,7 +192,20 @@
             <pre><code>curl 'https://anil.diwi.org/japan-realestate/api/municipalities?prefecture_code=13'</code></pre>
 
             <h3 style="margin-top: 1.5rem; margin-bottom: 0.5rem;">Search Transactions</h3>
-            <pre><code>curl 'https://anil.diwi.org/japan-realestate/api/transactions?prefecture_code=13&property_types=Apartment&price_max=50000000&limit=10'</code></pre>
+            <pre><code>curl --get 'https://anil.diwi.org/japan-realestate/api/transactions' \
+  --data-urlencode 'prefecture_code=13' \
+  --data-urlencode 'property_types=Pre-owned Condominiums, etc.' \
+  --data-urlencode 'price_max=50000000' \
+  --data-urlencode 'limit=10'</code></pre>
+
+            <h3 style="margin-top: 1.5rem; margin-bottom: 0.5rem;">One-Stop Area Snapshot</h3>
+            <pre><code>curl 'https://anil.diwi.org/japan-realestate/api/area-snapshot?municipality_codes=13103,13113&amp;year_min=2023'</code></pre>
+
+            <h3 style="margin-top: 1.5rem; margin-bottom: 0.5rem;">Property Valuation</h3>
+            <pre><code>curl --get 'https://anil.diwi.org/japan-realestate/api/valuation' \
+  --data-urlencode 'municipality_code=13103' \
+  --data-urlencode 'area_m2=65' \
+  --data-urlencode 'building_year=2015'</code></pre>
 
             <h3 style="margin-top: 1.5rem; margin-bottom: 0.5rem;">Interactive Documentation</h3>
             <p>
@@ -203,9 +216,14 @@
 
         <section id="mcp-section">
             <h2>MCP (Model Context Protocol) Tools</h2>
-            <p>AI agents can discover and call these tools to analyze real estate data:</p>
+            <p>AI agents can connect directly via <strong>Streamable HTTP JSON-RPC 2.0</strong> (<code>POST https://anil.diwi.org/japan-realestate/mcp/</code>) or use the REST shortcuts below:</p>
 
-            <h3 style="margin-top: 1.5rem; margin-bottom: 0.5rem;">Discover Tools</h3>
+            <h3 style="margin-top: 1.5rem; margin-bottom: 0.5rem;">Standard MCP JSON-RPC 2.0 (Streamable HTTP)</h3>
+            <pre><code>curl -X POST https://anil.diwi.org/japan-realestate/mcp/ \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'</code></pre>
+
+            <h3 style="margin-top: 1.5rem; margin-bottom: 0.5rem;">Discover Tools (REST)</h3>
             <pre><code>curl https://anil.diwi.org/japan-realestate/mcp/tools</code></pre>
 
             <h3 style="margin-top: 1.5rem; margin-bottom: 0.5rem;">Available Tools</h3>
@@ -214,18 +232,23 @@
                 <li><code>get_price_trends</code> - Historical price time series</li>
                 <li><code>get_district_prices</code> - Compare neighborhoods</li>
                 <li><code>get_median_price</code> - Latest statistics</li>
-                <li><code>list_prefectures</code> - All regions</li>
+                <li><code>get_area_snapshot</code> - One-stop percentile snapshot (p25/p50/p75/p90) for 1–3 municipalities</li>
+                <li><code>estimate_property_value</code> - Comparable-based property valuation &amp; listing check</li>
+                <li><code>list_prefectures</code> - All prefectures</li>
                 <li><code>list_municipalities</code> - Cities/wards</li>
-                <li><code>list_property_types</code> - Available types</li>
+                <li><code>list_districts</code> - Districts/chome for municipalities</li>
+                <li><code>list_property_types</code> - Available property types</li>
+                <li><code>list_structures</code> - Building structure types</li>
+                <li><code>list_floor_plans</code> - Floor plan layouts</li>
                 <li><code>get_statistics</code> - Database stats</li>
             </ul>
 
-            <h3 style="margin-top: 1.5rem; margin-bottom: 0.5rem;">Call a Tool</h3>
+            <h3 style="margin-top: 1.5rem; margin-bottom: 0.5rem;">Call a Tool (REST Shortcut)</h3>
             <pre><code>curl -X POST https://anil.diwi.org/japan-realestate/mcp/call/search_transactions \
   -H "Content-Type: application/json" \
   -d '{
     "prefecture_code": "13",
-    "property_types": "Apartment",
+    "property_types": "Pre-owned Condominiums, etc.",
     "price_max": 50000000,
     "limit": 5
   }'</code></pre>

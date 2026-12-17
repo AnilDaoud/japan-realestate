@@ -165,13 +165,8 @@ CREATE TABLE transactions (
 -- OPTIMIZED INDEXES
 -- =============================================================================
 
--- Primary query pattern: Filter by prefecture + municipality + year + unit_price valid
--- This covers: main charts, cohorts, ward comparison, valuation
-CREATE INDEX idx_tx_main_filter ON transactions(
-    prefecture_code,
-    municipality_code,
-    transaction_year
-) WHERE unit_price IS NOT NULL AND unit_price > 0 AND unit_price < 50000000;
+-- Note: idx_tx_main_filter was removed because idx_tx_trends is a strict
+-- superset with the identical partial predicate.
 
 -- For aggregation queries (price trends) - include columns for covering index
 CREATE INDEX idx_tx_trends ON transactions(
@@ -404,6 +399,46 @@ SELECT
     MAX(building_year) FILTER (WHERE building_year > 1900) as max_building_year
 FROM transactions;
 
+-- Quarterly counts (for /stats and Data Audit)
+CREATE MATERIALIZED VIEW mv_quarterly_counts AS
+SELECT
+    transaction_year,
+    transaction_quarter,
+    COUNT(*) as count
+FROM transactions
+GROUP BY transaction_year, transaction_quarter;
+
+CREATE UNIQUE INDEX idx_mv_quarterly_counts ON mv_quarterly_counts(
+    transaction_year, transaction_quarter
+);
+
+-- Single-row database summary & data quality audit counts
+CREATE MATERIALIZED VIEW mv_db_summary AS
+SELECT
+    COUNT(*) as total_records,
+    COUNT(DISTINCT prefecture_code) as prefectures,
+    COUNT(DISTINCT municipality_code) as municipalities,
+    COUNT(DISTINCT NULLIF(district_name, '')) as districts,
+    MIN(transaction_year) as earliest_year,
+    MAX(transaction_year) as latest_year,
+    MIN(transaction_quarter) as earliest_quarter,
+    MAX(transaction_quarter) as latest_quarter,
+    COUNT(*) FILTER (WHERE area_m2 = 9999) as sentinel_9999,
+    COUNT(*) FILTER (WHERE area_m2 = 8888) as sentinel_8888,
+    COUNT(*) FILTER (WHERE area_m2 <= 0) as invalid_area,
+    COUNT(*) FILTER (WHERE trade_price < 1000) as extreme_low_price,
+    COUNT(*) FILTER (
+        WHERE area_m2 IN (9999, 8888) OR area_m2 <= 0 OR trade_price < 1000
+    ) as flagged_count
+FROM transactions;
+
+-- Pipeline metadata (last ingest timestamp, record counts, etc.)
+CREATE TABLE IF NOT EXISTS metadata (
+    key        TEXT PRIMARY KEY,
+    value      TEXT,
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
 -- =============================================================================
 -- REFRESH FUNCTION
 -- =============================================================================
@@ -411,10 +446,28 @@ FROM transactions;
 CREATE OR REPLACE FUNCTION refresh_materialized_views()
 RETURNS void AS $$
 BEGIN
-    REFRESH MATERIALIZED VIEW CONCURRENTLY mv_price_trends;
-    REFRESH MATERIALIZED VIEW CONCURRENTLY mv_ward_stats;
+    BEGIN
+        REFRESH MATERIALIZED VIEW CONCURRENTLY mv_price_trends;
+    EXCEPTION WHEN OTHERS THEN
+        REFRESH MATERIALIZED VIEW mv_price_trends;
+    END;
+
+    BEGIN
+        REFRESH MATERIALIZED VIEW CONCURRENTLY mv_ward_stats;
+    EXCEPTION WHEN OTHERS THEN
+        REFRESH MATERIALIZED VIEW mv_ward_stats;
+    END;
+
     REFRESH MATERIALIZED VIEW mv_filter_options;
     REFRESH MATERIALIZED VIEW mv_year_ranges;
+
+    BEGIN
+        REFRESH MATERIALIZED VIEW CONCURRENTLY mv_quarterly_counts;
+    EXCEPTION WHEN OTHERS THEN
+        REFRESH MATERIALIZED VIEW mv_quarterly_counts;
+    END;
+
+    REFRESH MATERIALIZED VIEW mv_db_summary;
 END;
 $$ LANGUAGE plpgsql;
 

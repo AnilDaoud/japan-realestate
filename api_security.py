@@ -3,24 +3,28 @@ Rate limiting for Japan Real Estate API.
 Public API - no authentication required, IP-based rate limiting only.
 """
 
-import time
-import os
-import logging
+from collections import defaultdict, deque
 import ipaddress
-from collections import defaultdict
-from datetime import datetime, timedelta
-from fastapi import FastAPI, HTTPException, Request
+import logging
+import os
+import time
+from typing import Deque, Dict, Iterable, List, Optional, Tuple, Union
+
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 # =============================================================================
-# LOGGING SETUP
+# LOGGING SETUP (YYYY-MM-DDTHH:MM:SSZ LEVEL <message>)
 # =============================================================================
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s | %(levelname)s | %(message)s',
-    handlers=[logging.StreamHandler()]
-)
+
+class _UTCFormatter(logging.Formatter):
+    converter = time.gmtime
+
+
+_handler = logging.StreamHandler()
+_handler.setFormatter(_UTCFormatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%SZ"))
+logging.basicConfig(level=logging.INFO, handlers=[_handler], force=True)
 
 logger = logging.getLogger(__name__)
 
@@ -28,13 +32,68 @@ logger = logging.getLogger(__name__)
 # RATE LIMITING (IP-based, no authentication)
 # =============================================================================
 
-request_counts = defaultdict(list)  # ip -> [timestamp, timestamp, ...]
+IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
+
+request_counts: Dict[str, Deque[float]] = defaultdict(deque)  # ip -> deque([ts, ...])
+_last_cleanup: float = 0.0
 
 RATE_LIMIT_PER_MINUTE = 100  # 100 requests per minute per IP
 RATE_LIMIT_WINDOW = 60  # 1 minute window (seconds)
+CLEANUP_INTERVAL = 60  # Sweep stale IPs at most once per minute
+CLEANUP_SIZE_THRESHOLD = 1000
 
 
-def check_rate_limit(client_ip: str) -> tuple[bool, dict]:
+def parse_trusted_proxies(raw: Optional[str] = None) -> List[IPNetwork]:
+    """Parse comma-separated proxy IPs or CIDRs into ip_network objects."""
+    if raw is None:
+        raw = os.environ.get("TRUSTED_PROXY_IPS", "")
+    networks: List[IPNetwork] = []
+    for item in raw.split(","):
+        token = item.strip()
+        if not token:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            logger.warning("Ignoring invalid TRUSTED_PROXY_IPS entry: %r", token)
+    return networks
+
+
+def is_trusted_proxy(host: Optional[str], trusted_networks: Iterable[IPNetwork]) -> bool:
+    """Return True if host is a valid IP inside one of trusted_networks."""
+    if not host or not trusted_networks:
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(addr in net for net in trusted_networks)
+
+
+def _valid_ip(value: str) -> bool:
+    """Return True if value is a parseable IPv4 or IPv6 address."""
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _sweep_stale_ips(now: float, cutoff: float) -> None:
+    """Evict expired timestamps and empty IP buckets to bound memory."""
+    global _last_cleanup
+    if now - _last_cleanup < CLEANUP_INTERVAL and len(request_counts) < CLEANUP_SIZE_THRESHOLD:
+        return
+    _last_cleanup = now
+    for ip in list(request_counts.keys()):
+        dq = request_counts[ip]
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if not dq:
+            del request_counts[ip]
+
+
+def check_rate_limit(client_ip: str) -> Tuple[bool, Dict[str, str]]:
     """
     Check if client IP is within rate limit.
     Returns: (is_allowed, headers)
@@ -42,104 +101,98 @@ def check_rate_limit(client_ip: str) -> tuple[bool, dict]:
     now = time.time()
     cutoff = now - RATE_LIMIT_WINDOW
 
-    # Clean old requests
-    request_counts[client_ip] = [
-        ts for ts in request_counts[client_ip] if ts > cutoff
-    ]
+    _sweep_stale_ips(now, cutoff)
 
-    # Clean up empty IP keys to prevent unbounded memory growth
-    for ip in [k for k, v in request_counts.items() if not v]:
-        del request_counts[ip]
+    dq = request_counts[client_ip]
+    while dq and dq[0] <= cutoff:
+        dq.popleft()
 
-    # Count recent requests
-    recent_count = len(request_counts[client_ip])
+    recent_count = len(dq)
 
-    # Check limit
     if recent_count >= RATE_LIMIT_PER_MINUTE:
-        reset_time = min(request_counts[client_ip]) + RATE_LIMIT_WINDOW
+        reset_time = int(dq[0] + RATE_LIMIT_WINDOW)
         headers = {
             "X-RateLimit-Limit": str(RATE_LIMIT_PER_MINUTE),
             "X-RateLimit-Remaining": "0",
-            "X-RateLimit-Reset": str(int(reset_time)),
+            "X-RateLimit-Reset": str(reset_time),
         }
         return False, headers
 
-    # Record this request
-    request_counts[client_ip].append(now)
-
-    # Return remaining
+    dq.append(now)
+    reset_time = int(dq[0] + RATE_LIMIT_WINDOW)
     headers = {
         "X-RateLimit-Limit": str(RATE_LIMIT_PER_MINUTE),
         "X-RateLimit-Remaining": str(RATE_LIMIT_PER_MINUTE - recent_count - 1),
-        "X-RateLimit-Reset": str(int(cutoff + RATE_LIMIT_WINDOW)),
+        "X-RateLimit-Reset": str(reset_time),
     }
-
     return True, headers
 
 
-def add_rate_limit_middleware(app: FastAPI):
+def resolve_client_ip(request: Request, trusted_networks: Iterable[IPNetwork]) -> str:
+    """Resolve real client IP, honoring forwarded headers only from trusted proxies.
+
+    Walks X-Forwarded-For right-to-left skipping trusted proxy CIDRs so a
+    client-supplied leading X-Forwarded-For token cannot spoof rate limits.
+    """
+    client_host = request.client.host if request.client else "unknown"
+    if not is_trusted_proxy(client_host, trusted_networks):
+        return client_host
+
+    forwarded_values = (
+        request.headers.getlist("x-forwarded-for")
+        if hasattr(request.headers, "getlist")
+        else [v for v in [request.headers.get("x-forwarded-for")] if v]
+    )
+    if forwarded_values:
+        forwarded = ",".join(forwarded_values)
+        for raw_token in reversed(forwarded.split(",")):
+            candidate = raw_token.strip()
+            if not candidate:
+                continue
+            if not _valid_ip(candidate):
+                break
+            if not is_trusted_proxy(candidate, trusted_networks):
+                return candidate
+        return client_host
+
+    real_ip = request.headers.get("x-real-ip")
+    if real_ip:
+        candidate = real_ip.strip()
+        if candidate and _valid_ip(candidate) and not is_trusted_proxy(candidate, trusted_networks):
+            return candidate
+    return client_host
+
+
+def add_rate_limit_middleware(app: FastAPI) -> None:
     """Add IP-based rate limiting middleware."""
+    trusted_networks = parse_trusted_proxies()
 
     @app.middleware("http")
     async def rate_limit_middleware(request: Request, call_next):
-        # Skip health check
-        if request.url.path == "/health":
+        root_path = request.scope.get("root_path", "").rstrip("/")
+        if root_path and request.url.path == root_path:
+            route_path = "/"
+        elif root_path and request.url.path.startswith(root_path + "/"):
+            route_path = request.url.path[len(root_path):]
+        else:
+            route_path = request.url.path
+        if route_path == "/health":
             return await call_next(request)
 
-        # Get client IP. Only trust proxy headers from a known reverse proxy;
-        # otherwise fall back to the direct connection address so spoofed
-        # X-Forwarded-For / X-Real-IP headers cannot bypass rate limiting.
-        # Set TRUSTED_PROXY_IPS (comma-separated) to the reverse proxy address(es).
-        trusted_proxies = {
-            ip.strip()
-            for ip in os.environ.get("TRUSTED_PROXY_IPS", "").split(",")
-            if ip.strip()
-        }
-        client_host = request.client.host if request.client else "unknown"
-
-        if trusted_proxies and client_host in trusted_proxies:
-            # The trusted proxy MUST overwrite/sanitize X-Forwarded-For (not
-            # blindly append), otherwise a spoofed first token could still
-            # evade rate limiting.
-            def _valid_ip(value):
-                # Accept both IPv4 and IPv6; reject anything that is not a
-                # parseable address (e.g. spoofed hostnames or garbage).
-                try:
-                    ipaddress.ip_address(value)
-                    return True
-                except ValueError:
-                    return False
-
-            forwarded = request.headers.get("x-forwarded-for")
-            if forwarded:
-                first = forwarded.split(",")[0].strip()
-                # Validate the first token is a plausible IP before trusting it.
-                if first and _valid_ip(first):
-                    client_ip = first
-                else:
-                    client_ip = client_host
-            else:
-                real_ip = request.headers.get("x-real-ip")
-                client_ip = real_ip.strip() if real_ip and _valid_ip(real_ip.strip()) else client_host
-        else:
-            client_ip = client_host
-
-        # Check rate limit
+        client_ip = resolve_client_ip(request, trusted_networks)
         is_allowed, headers = check_rate_limit(client_ip)
 
         if not is_allowed:
-            logger.warning(f"Rate limit exceeded for {client_ip}")
+            logger.warning("Rate limit exceeded for %s", client_ip)
             return JSONResponse(
                 status_code=429,
-                content={"detail": f"Rate limit exceeded: {RATE_LIMIT_PER_MINUTE} requests per minute per IP"},
+                content={
+                    "detail": f"Rate limit exceeded: {RATE_LIMIT_PER_MINUTE} requests per minute per IP"
+                },
                 headers=headers,
             )
 
-        # Call endpoint
         response = await call_next(request)
-
-        # Add rate limit headers
         for key, value in headers.items():
             response.headers[key] = value
-
         return response

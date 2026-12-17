@@ -23,7 +23,11 @@ Dockerfile
 docker-compose.yml
 .dockerignore
 
-# Misc
+# Env & Data Dumps & Logs
+.env
+.env.*
+backups/
+logs/
+*.sql
 *.md
 *.log
-.env.example

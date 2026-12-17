@@ -6,15 +6,17 @@ Fetches transaction data from MLIT API and loads into PostgreSQL.
 Usage:
     python ingest_data.py --year 2023 --prefecture 13
     python ingest_data.py --full --prefecture 13
+    python ingest_data.py --recent-years 2
     python ingest_data.py --incremental
     python ingest_data.py --refresh-fx-only
+    python ingest_data.py --refresh-views
 """
 
 import argparse
 import hashlib
 import os
 import sys
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 from typing import List, Dict, Any, Optional
 import time
 
@@ -169,34 +171,40 @@ PROPERTY_TYPE_MAP = {
 }
 
 
+def clean_text(value: Any) -> Optional[str]:
+    """Normalize text values: convert full-width spaces, strip, and map empty to None."""
+    if value is None:
+        return None
+    cleaned = str(value).replace("\u3000", " ").strip()
+    return cleaned if cleaned else None
+
+
 def parse_building_year(year_str: str) -> Optional[int]:
     if not year_str:
         return None
+    year_s = str(year_str).strip()
+    if not year_s or "戦前" in year_s or "pre-war" in year_s.lower():
+        return None
     try:
-        year = int(year_str)
+        year = int(year_s)
         if 1900 <= year <= 2100:
             return year
     except (ValueError, TypeError):
         pass
-    year_str = str(year_str)
-    if "令和" in year_str or "Reiwa" in year_str:
-        try:
-            num = int(''.join(filter(str.isdigit, year_str)))
-            return 2018 + num
-        except ValueError:
-            pass
-    elif "平成" in year_str or "Heisei" in year_str:
-        try:
-            num = int(''.join(filter(str.isdigit, year_str)))
-            return 1988 + num
-        except ValueError:
-            pass
-    elif "昭和" in year_str or "Showa" in year_str:
-        try:
-            num = int(''.join(filter(str.isdigit, year_str)))
-            return 1925 + num
-        except ValueError:
-            pass
+
+    era_bases = [
+        (("令和", "Reiwa"), 2018),
+        (("平成", "Heisei"), 1988),
+        (("昭和", "Showa"), 1925),
+    ]
+    for tokens, base in era_bases:
+        if any(tok in year_s for tok in tokens):
+            if "元年" in year_s:
+                return base + 1
+            digits = "".join(filter(str.isdigit, year_s))
+            if digits:
+                return base + int(digits)
+            return None
     return None
 
 
@@ -258,7 +266,7 @@ def transform_record(
     else:
         municipality_code = None
 
-    property_type_raw = record.get("Type", "")
+    property_type_raw = clean_text(record.get("Type")) or ""
     property_type_id = PROPERTY_TYPE_MAP.get(property_type_raw)
 
     trade_price = parse_numeric(record.get("TradePrice"))
@@ -276,30 +284,30 @@ def transform_record(
         "price_classification": record.get("PriceCategory", "01")[:2] if record.get("PriceCategory") else "01",
         "prefecture_code": prefecture_code,
         "municipality_code": municipality_code,
-        "municipality_name": record.get("Municipality", ""),
-        "district_name": record.get("DistrictName"),
+        "municipality_name": clean_text(record.get("Municipality")) or "",
+        "district_name": clean_text(record.get("DistrictName")),
         "property_type_id": property_type_id,
-        "property_type_raw": property_type_raw,
+        "property_type_raw": property_type_raw or None,
         "trade_price": int(trade_price) if trade_price else None,
         "unit_price": int(unit_price) if unit_price else None,
         "area_m2": area_m2,
         "total_floor_area_m2": total_floor_area,
-        "floor_plan": record.get("FloorPlan"),
+        "floor_plan": clean_text(record.get("FloorPlan")),
         "building_year": building_year,
-        "structure": record.get("Structure"),
-        "land_shape": record.get("LandShape"),
+        "structure": clean_text(record.get("Structure")),
+        "land_shape": clean_text(record.get("LandShape")),
         "frontage_m": frontage,
-        "road_direction": record.get("Direction"),
-        "road_type": record.get("Classification"),
+        "road_direction": clean_text(record.get("Direction")),
+        "road_type": clean_text(record.get("Classification")),
         "road_width_m": road_width,
-        "city_planning": record.get("CityPlanning"),
+        "city_planning": clean_text(record.get("CityPlanning")),
         "coverage_ratio": int(coverage_ratio) if coverage_ratio else None,
         "floor_area_ratio": int(floor_area_ratio) if floor_area_ratio else None,
         "transaction_year": year,
         "transaction_quarter": quarter if quarter else parse_quarter_from_period(record.get("Period", "")),
-        "transaction_period": record.get("Period"),
-        "renovation": record.get("Renovation"),
-        "remarks": record.get("Remarks"),
+        "transaction_period": clean_text(record.get("Period")),
+        "renovation": clean_text(record.get("Renovation")),
+        "remarks": clean_text(record.get("Remarks")),
     }
 
 
@@ -317,15 +325,27 @@ def ensure_prefecture_exists(conn, code: str, name_en: str):
     conn.commit()
 
 
-def ensure_municipality_exists(conn, code: str, prefecture_code: str, name: str):
-    if not code or len(code) != 5:
+def ensure_municipalities_batch(conn, municipalities: Dict[str, str], prefecture_code: str):
+    if not municipalities:
+        return
+    rows = [
+        (code, prefecture_code, name, name)
+        for code, name in municipalities.items()
+        if code and len(code) == 5
+    ]
+    if not rows:
         return
     with conn.cursor() as cur:
-        cur.execute("""
+        execute_values(
+            cur,
+            """
             INSERT INTO municipalities (code, prefecture_code, name_ja, name_en)
-            VALUES (%s, %s, %s, %s)
+            VALUES %s
             ON CONFLICT (code) DO NOTHING
-        """, (code, prefecture_code, name, name))
+            """,
+            rows,
+            page_size=500,
+        )
     conn.commit()
 
 
@@ -333,14 +353,13 @@ def insert_transactions(conn, records: List[Dict[str, Any]], prefecture_code: st
     if not records:
         return 0
 
-    # First, ensure all municipalities exist
-    seen_municipalities = set()
+    # Batch-ensure all municipalities exist in a single roundtrip
+    seen_municipalities: Dict[str, str] = {}
     for record in records:
         muni_code = record.get("municipality_code")
-        muni_name = record.get("municipality_name", "")
-        if muni_code and muni_code not in seen_municipalities:
-            ensure_municipality_exists(conn, muni_code, prefecture_code, muni_name)
-            seen_municipalities.add(muni_code)
+        if muni_code and len(muni_code) == 5 and muni_code not in seen_municipalities:
+            seen_municipalities[muni_code] = record.get("municipality_name", "")
+    ensure_municipalities_batch(conn, seen_municipalities, prefecture_code)
 
     columns = [
         "source_hash", "price_classification", "prefecture_code",
@@ -362,11 +381,12 @@ def insert_transactions(conn, records: List[Dict[str, Any]], prefecture_code: st
         INSERT INTO transactions ({', '.join(columns)})
         VALUES %s
         ON CONFLICT (source_hash) DO NOTHING
+        RETURNING 1
     """
 
     with conn.cursor() as cur:
-        execute_values(cur, insert_sql, values, page_size=1000)
-        inserted = cur.rowcount
+        inserted_rows = execute_values(cur, insert_sql, values, page_size=1000, fetch=True)
+        inserted = len(inserted_rows)
 
     conn.commit()
     return inserted
@@ -481,6 +501,7 @@ def ingest_full_history(
     print(f"\n{'='*60}")
     print(f"COMPLETE: {total:,} total records inserted")
     print('='*60)
+    return total
 
 
 def find_latest_available_quarter(client: MLITApiClient) -> tuple:
@@ -539,6 +560,41 @@ def ingest_incremental(client: MLITApiClient, conn):
     # Also refresh FX rates
     print("\nRefreshing FX rates...")
     refresh_fx_rates(conn)
+    return total
+
+
+def refresh_views_and_metadata(conn, inserted_count: Optional[int] = None):
+    """Refresh materialized views, run ANALYZE, and record pipeline metadata."""
+    print("\nRefreshing materialized views and analyzing transactions...")
+    old_autocommit = conn.autocommit
+    try:
+        if not old_autocommit:
+            conn.commit()
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute("SELECT refresh_materialized_views();")
+            cur.execute("ANALYZE transactions;")
+            now_iso = datetime.now(timezone.utc).isoformat()
+            cur.execute(
+                """
+                INSERT INTO metadata (key, value, updated_at)
+                VALUES ('last_ingest_at', %s, NOW())
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                """,
+                (now_iso,),
+            )
+            if inserted_count is not None:
+                cur.execute(
+                    """
+                    INSERT INTO metadata (key, value, updated_at)
+                    VALUES ('last_ingest_inserted', %s, NOW())
+                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                    """,
+                    (str(inserted_count),),
+                )
+        print("  Materialized views and statistics refreshed.")
+    finally:
+        conn.autocommit = old_autocommit
 
 
 # =============================================================================
@@ -549,33 +605,33 @@ FX_API_BASE = "https://api.frankfurter.app"
 FX_CURRENCIES = ["USD", "EUR", "GBP"]
 
 
-def fetch_fx_rate(rate_date: date, currency: str, max_retries: int = 3) -> Optional[float]:
-    """Fetch FX rate for a specific date and currency from Frankfurter API."""
+def fetch_fx_rates_batch(rate_date: date, currencies: List[str], max_retries: int = 3) -> Dict[str, float]:
+    """Fetch FX rates for multiple currencies in a single Frankfurter API request."""
+    to_param = ",".join(currencies)
     for attempt in range(max_retries):
         try:
             resp = requests.get(
                 f"{FX_API_BASE}/{rate_date.isoformat()}",
-                params={"from": "JPY", "to": currency},
+                params={"from": "JPY", "to": to_param},
                 timeout=10
             )
 
             if resp.status_code == 200:
                 data = resp.json()
-                if 'rates' in data and currency in data['rates']:
-                    return data['rates'][currency]
+                rates = data.get("rates", {})
+                return {c: float(rates[c]) for c in currencies if c in rates}
             elif resp.status_code == 404:
-                # Date not available (weekend/holiday) - try previous day
                 from datetime import timedelta
                 alt_date = rate_date - timedelta(days=1)
-                return fetch_fx_rate(alt_date, currency, max_retries=1)
+                return fetch_fx_rates_batch(alt_date, currencies, max_retries=1)
 
         except requests.RequestException as e:
             if attempt < max_retries - 1:
                 time.sleep(1)
                 continue
-            print(f"  Warning: Failed to fetch {currency} for {rate_date}: {e}")
+            print(f"  Warning: Failed to fetch {to_param} for {rate_date}: {e}")
 
-    return None
+    return {}
 
 
 def refresh_fx_rates(conn, start_year: int = 2005):
@@ -587,39 +643,30 @@ def refresh_fx_rates(conn, start_year: int = 2005):
     quarters_to_check = []
     for year in range(start_year, current_year + 1):
         for quarter in range(1, 5):
-            # Don't fetch future quarters
             if year > current_year or (year == current_year and quarter > current_quarter):
                 continue
             quarters_to_check.append((year, quarter))
 
-    # Check which rates are missing
     cur = conn.cursor()
+    cur.execute("SELECT currency, year, quarter FROM fx_rates")
+    existing = {(row[0], int(row[1]), int(row[2])) for row in cur.fetchall()}
 
     rates_to_insert = []
-    missing_count = 0
 
     for year, quarter in quarters_to_check:
-        # Use mid-quarter date
+        missing_currencies = [c for c in FX_CURRENCIES if (c, year, quarter) not in existing]
+        if not missing_currencies:
+            continue
+
         month = (quarter - 1) * 3 + 2
         rate_date = date(year, month, 15)
+        fetched = fetch_fx_rates_batch(rate_date, missing_currencies)
 
-        for currency in FX_CURRENCIES:
-            # Check if rate exists
-            cur.execute("""
-                SELECT rate FROM fx_rates
-                WHERE currency = %s AND year = %s AND quarter = %s
-            """, (currency, year, quarter))
+        for currency, rate in fetched.items():
+            rates_to_insert.append((currency, year, quarter, rate, rate_date))
+            print(f"  Fetched {year} Q{quarter} {currency}: {rate:.8f}")
 
-            if cur.fetchone() is None:
-                missing_count += 1
-                # Fetch from API
-                rate = fetch_fx_rate(rate_date, currency)
-
-                if rate is not None:
-                    rates_to_insert.append((currency, year, quarter, rate, rate_date))
-                    print(f"  Fetched {year} Q{quarter} {currency}: {rate:.8f}")
-
-                time.sleep(0.2)  # Rate limiting
+        time.sleep(0.2)  # Rate limiting
 
     # Insert new rates
     if rates_to_insert:
@@ -636,6 +683,7 @@ def refresh_fx_rates(conn, start_year: int = 2005):
         conn.commit()
         print(f"  Inserted {len(rates_to_insert)} new FX rates")
     else:
+        conn.commit()
         print("  All FX rates up to date")
 
     cur.close()
@@ -645,21 +693,27 @@ def main():
     parser = argparse.ArgumentParser(description="MLIT Data Ingestion Pipeline")
 
     parser.add_argument("--full", action="store_true", help="Full historical import (2005-present)")
+    parser.add_argument("--recent-years", type=int, help="Import only the most recent N years (faster monthly cron)")
     parser.add_argument("--incremental", action="store_true", help="Import only latest quarter")
     parser.add_argument("--year", type=int, help="Specific year to import")
     parser.add_argument("--prefecture", type=str, help="Prefecture code (e.g., 13 for Tokyo)")
     parser.add_argument("--quarter", type=int, choices=[1, 2, 3, 4], help="Specific quarter (1-4)")
     parser.add_argument("--refresh-fx-only", action="store_true", help="Only refresh FX rates (no API key needed)")
+    parser.add_argument("--refresh-views", action="store_true", help="Refresh materialized views and ANALYZE (no API key needed)")
 
     args = parser.parse_args()
 
     conn = get_db_connection()
 
     try:
-        # FX-only refresh doesn't need API key
+        # Operations that do not need an MLIT API key
         if args.refresh_fx_only:
             print("Refreshing FX rates...")
             refresh_fx_rates(conn)
+            return
+
+        if args.refresh_views:
+            refresh_views_and_metadata(conn)
             return
 
         # All other operations need API key
@@ -672,30 +726,47 @@ def main():
 
         if args.full:
             prefectures = [args.prefecture] if args.prefecture else None
-            ingest_full_history(client, conn, prefectures=prefectures)
-            # Also refresh FX rates after full import
+            total = ingest_full_history(client, conn, prefectures=prefectures)
             print("\nRefreshing FX rates...")
             refresh_fx_rates(conn)
+            refresh_views_and_metadata(conn, total)
+
+        elif args.recent_years:
+            if args.recent_years < 1:
+                print("Error: --recent-years must be >= 1")
+                sys.exit(1)
+            start_year = datetime.now().year - args.recent_years + 1
+            prefectures = [args.prefecture] if args.prefecture else None
+            total = ingest_full_history(client, conn, start_year=start_year, prefectures=prefectures)
+            print("\nRefreshing FX rates...")
+            refresh_fx_rates(conn)
+            refresh_views_and_metadata(conn, total)
 
         elif args.incremental:
-            ingest_incremental(client, conn)
+            total = ingest_incremental(client, conn)
+            refresh_views_and_metadata(conn, total)
 
         elif args.year:
             prefectures = [args.prefecture] if args.prefecture else sorted(set(PREFECTURE_CODES.values()))
             quarters = [args.quarter] if args.quarter else None
+            total = 0
 
             for pref in prefectures:
                 print(f"\nImporting {args.year} for prefecture {pref}")
-                ingest_prefecture_year(client, conn, pref, args.year, quarters)
+                total += ingest_prefecture_year(client, conn, pref, args.year, quarters)
+
+            refresh_views_and_metadata(conn, total)
 
         else:
             parser.print_help()
             print("\nExamples:")
             print("  python ingest_data.py --full                      # Full import")
+            print("  python ingest_data.py --recent-years 2            # Recent 2 years")
             print("  python ingest_data.py --year 2023                 # Single year")
             print("  python ingest_data.py --year 2023 --prefecture 13 # Tokyo 2023")
             print("  python ingest_data.py --incremental               # Latest quarter")
             print("  python ingest_data.py --refresh-fx-only           # Refresh FX rates only")
+            print("  python ingest_data.py --refresh-views             # Refresh MVs only")
 
     finally:
         conn.close()

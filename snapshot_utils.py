@@ -20,27 +20,15 @@ import re
 # SNAPSHOT CONSTANTS
 # =============================================================================
 
-# Validation rule for ``municipality_codes``: 1-3 comma-separated codes.
 MAX_SNAPSHOT_MUNICIPALITIES = 3
 
-# Top-districts list defaults (per snapshot request, across the selected
-# municipalities). Mirrors ``limit`` handling on /price-by-district.
 SNAPSHOT_DISTRICT_LIMIT_DEFAULT = 10
 SNAPSHOT_DISTRICT_LIMIT_MAX = 50
 
-# Groups with fewer transactions than this are flagged as low-sample in the
-# dashboard (warning captions) and exposed via ``low_sample_threshold`` in the
-# API payload so clients can apply the same rule.
 SNAPSHOT_LOW_SAMPLE_COUNT = 10
 
-# Condominium segment used for the size-band breakdown. Matches the exact MLIT
-# label surfaced by /property-types.
 CONDO_PROPERTY_TYPE = "Pre-owned Condominiums, etc."
 
-# Canonical key set of one ``municipalities[]`` entry, mirroring the columns of
-# ``build_snapshot_overall_query`` in query order. Clients (dashboard tab, MCP
-# agents) can rely on every requested municipality appearing with these keys
-# even when it has no matching transactions — see ``empty_snapshot_municipality``.
 SNAPSHOT_MUNICIPALITY_KEYS = (
     "municipality_code",
     "municipality_name",
@@ -60,14 +48,15 @@ SNAPSHOT_MUNICIPALITY_KEYS = (
 
 _MUNICIPALITY_CODE_RE = re.compile(r"^\d{1,5}$")
 
-# Validity guards shared by every snapshot query. Same unit-price bounds the
-# dashboard uses for its aggregations elsewhere in app.py.
 _BASE_CONDITIONS = [
     "t.trade_price IS NOT NULL",
-    "t.trade_price > 0",
+    "t.trade_price >= 1000",
     "t.unit_price IS NOT NULL",
     "t.unit_price > 0",
     "t.unit_price < 50000000",
+    "t.area_m2 IS NOT NULL",
+    "t.area_m2 > 0",
+    "t.area_m2 NOT IN (9999, 8888)",
 ]
 
 
@@ -76,14 +65,7 @@ _BASE_CONDITIONS = [
 # =============================================================================
 
 def parse_municipality_codes(value):
-    """Validate and normalize the ``municipality_codes`` snapshot parameter.
-
-    Rules: required; comma-separated; each code 1-5 digits; duplicates are
-    dropped; at most ``MAX_SNAPSHOT_MUNICIPALITIES`` codes (the Area Snapshot
-    is a side-by-side comparison, not a national table). Raises ``ValueError``
-    with a client-safe message when a rule is violated; API endpoints convert
-    this into HTTP 400.
-    """
+    """Validate and normalize the ``municipality_codes`` snapshot parameter."""
     if value is None or not str(value).strip():
         raise ValueError(
             "municipality_codes is required (comma-separated codes, "
@@ -116,14 +98,7 @@ def parse_municipality_codes(value):
 
 
 def empty_snapshot_municipality(code):
-    """Build the stable empty-state entry for one requested municipality.
-
-    Returned when a municipality has no matching transactions so the
-    ``municipalities[]`` schema is identical whether or not data exists: the
-    same keys as a populated row (``SNAPSHOT_MUNICIPALITY_KEYS`` +
-    ``segments``/``size_bands``), with a ``0`` transaction count, ``None``
-    percentiles/span facts, and empty breakdown lists.
-    """
+    """Build the stable empty-state entry for one requested municipality."""
     entry = {key: None for key in SNAPSHOT_MUNICIPALITY_KEYS}
     entry["municipality_code"] = code
     entry["transaction_count"] = 0
@@ -136,25 +111,27 @@ def empty_snapshot_municipality(code):
 # SQL FRAGMENTS
 # =============================================================================
 
-def _normalize_expr(column):
-    """Normalize a text column the same way ingestion does: full-width spaces
-    become normal spaces, result is trimmed, empty becomes NULL. Mirrors
-    ``api.py``'s ``normalized_text_expr`` so shared queries behave identically."""
-    return f"NULLIF(BTRIM(REPLACE({column}, '　', ' ')), '')"
-
-
-def _percentile_columns():
-    """p25/median/p75/p90 for total price and unit price + group count."""
+def _percentile_agg_columns():
+    """Compute p25/p50/p75/p90 for trade_price and unit_price with 2 sorts instead of 8."""
     return """
         COUNT(*) as transaction_count,
-        PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY t.trade_price)::BIGINT as total_price_p25,
-        PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.trade_price)::BIGINT as total_price_p50,
-        PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY t.trade_price)::BIGINT as total_price_p75,
-        PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY t.trade_price)::BIGINT as total_price_p90,
-        PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY t.unit_price)::BIGINT as unit_price_p25,
-        PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.unit_price)::BIGINT as unit_price_p50,
-        PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY t.unit_price)::BIGINT as unit_price_p75,
-        PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY t.unit_price)::BIGINT as unit_price_p90
+        PERCENTILE_CONT(ARRAY[0.25, 0.5, 0.75, 0.9]) WITHIN GROUP (ORDER BY t.trade_price) as tp,
+        PERCENTILE_CONT(ARRAY[0.25, 0.5, 0.75, 0.9]) WITHIN GROUP (ORDER BY t.unit_price) as up
+    """
+
+
+def _percentile_select_columns():
+    """Unpack the 2 percentile arrays produced by ``_percentile_agg_columns``."""
+    return """
+        transaction_count,
+        tp[1]::BIGINT as total_price_p25,
+        tp[2]::BIGINT as total_price_p50,
+        tp[3]::BIGINT as total_price_p75,
+        tp[4]::BIGINT as total_price_p90,
+        up[1]::BIGINT as unit_price_p25,
+        up[2]::BIGINT as unit_price_p50,
+        up[3]::BIGINT as unit_price_p75,
+        up[4]::BIGINT as unit_price_p90
     """
 
 
@@ -186,9 +163,7 @@ def _size_band_order_expr():
 
 def _snapshot_where(codes, extra_conditions=None, extra_params=None,
                     extra_first_conditions=None, extra_first_params=None):
-    """Build the shared WHERE clause: municipality IN-list + base guards, then
-    any feature-specific conditions (inserted before the caller's extra shared
-    filters so placeholder order matches parameter order)."""
+    """Build the shared WHERE clause preserving parameter placeholder order."""
     placeholders = ",".join(["%s"] * len(codes))
     conditions = [f"t.municipality_code IN ({placeholders})"] + _BASE_CONDITIONS
     params = list(codes)
@@ -206,22 +181,31 @@ def _snapshot_where(codes, extra_conditions=None, extra_params=None,
 # =============================================================================
 
 def build_snapshot_overall_query(codes, extra_conditions=None, extra_params=None):
-    """One row per municipality: overall distribution + span facts for the
-    summary panel."""
+    """One row per municipality: overall distribution + span facts."""
     where, params = _snapshot_where(codes, extra_conditions, extra_params)
     query = f"""
+    WITH agg AS (
+        SELECT
+            t.municipality_code,
+            COALESCE(m.name_en, m.name_ja) as municipality_name,
+            {_percentile_agg_columns()},
+            MIN(t.transaction_year) as earliest_year,
+            MAX(t.transaction_year) as latest_year,
+            ROUND(AVG(t.area_m2), 1) as avg_area_m2
+        FROM transactions t
+        JOIN municipalities m ON m.code = t.municipality_code
+        {where}
+        GROUP BY t.municipality_code, COALESCE(m.name_en, m.name_ja)
+    )
     SELECT
-        t.municipality_code,
-        COALESCE(m.name_en, m.name_ja) as municipality_name,
-        {_percentile_columns()},
-        MIN(t.transaction_year) as earliest_year,
-        MAX(t.transaction_year) as latest_year,
-        ROUND(AVG(t.area_m2), 1) as avg_area_m2
-    FROM transactions t
-    JOIN municipalities m ON m.code = t.municipality_code
-    {where}
-    GROUP BY t.municipality_code, COALESCE(m.name_en, m.name_ja)
-    ORDER BY t.municipality_code
+        municipality_code,
+        municipality_name,
+        {_percentile_select_columns()},
+        earliest_year,
+        latest_year,
+        avg_area_m2
+    FROM agg
+    ORDER BY municipality_code
     """
     return query, params
 
@@ -229,75 +213,97 @@ def build_snapshot_overall_query(codes, extra_conditions=None, extra_params=None
 def build_snapshot_segment_query(codes, extra_conditions=None, extra_params=None):
     """One row per municipality x property segment (property type label)."""
     where, params = _snapshot_where(codes, extra_conditions, extra_params)
-    segment_expr = f"COALESCE({_normalize_expr('t.property_type_raw')}, 'Unspecified')"
+    segment_expr = "COALESCE(NULLIF(t.property_type_raw, ''), 'Unspecified')"
     query = f"""
+    WITH agg AS (
+        SELECT
+            t.municipality_code,
+            COALESCE(m.name_en, m.name_ja) as municipality_name,
+            {segment_expr} as segment,
+            {_percentile_agg_columns()}
+        FROM transactions t
+        JOIN municipalities m ON m.code = t.municipality_code
+        {where}
+        GROUP BY t.municipality_code, COALESCE(m.name_en, m.name_ja), {segment_expr}
+    )
     SELECT
-        t.municipality_code,
-        COALESCE(m.name_en, m.name_ja) as municipality_name,
-        {segment_expr} as segment,
-        {_percentile_columns()}
-    FROM transactions t
-    JOIN municipalities m ON m.code = t.municipality_code
-    {where}
-    GROUP BY t.municipality_code, COALESCE(m.name_en, m.name_ja), {segment_expr}
-    ORDER BY t.municipality_code, transaction_count DESC
+        municipality_code,
+        municipality_name,
+        segment,
+        {_percentile_select_columns()}
+    FROM agg
+    ORDER BY municipality_code, transaction_count DESC
     """
     return query, params
 
 
 def build_snapshot_size_band_query(codes, extra_conditions=None, extra_params=None):
-    """One row per municipality x condo size band. Condominium transactions
-    only; area must be valid (excludes the sentinel 9999/8888 values)."""
+    """One row per municipality x condo size band (direct indexed predicate)."""
     where, params = _snapshot_where(
         codes,
         extra_conditions,
         extra_params,
         extra_first_conditions=[
-            "t.area_m2 IS NOT NULL",
-            "t.area_m2 > 0",
-            "t.area_m2 NOT IN (9999, 8888)",
-            f"{_normalize_expr('t.property_type_raw')} = %s",
+            "t.property_type_raw = %s",
         ],
         extra_first_params=[CONDO_PROPERTY_TYPE],
     )
     band_expr = _size_band_expr()
     order_expr = _size_band_order_expr()
     query = f"""
+    WITH agg AS (
+        SELECT
+            t.municipality_code,
+            COALESCE(m.name_en, m.name_ja) as municipality_name,
+            {band_expr} as size_band,
+            {order_expr} as band_order,
+            {_percentile_agg_columns()}
+        FROM transactions t
+        JOIN municipalities m ON m.code = t.municipality_code
+        {where}
+        GROUP BY t.municipality_code, COALESCE(m.name_en, m.name_ja), {band_expr}, {order_expr}
+    )
     SELECT
-        t.municipality_code,
-        COALESCE(m.name_en, m.name_ja) as municipality_name,
-        {band_expr} as size_band,
-        {_percentile_columns()}
-    FROM transactions t
-    JOIN municipalities m ON m.code = t.municipality_code
-    {where}
-    GROUP BY t.municipality_code, COALESCE(m.name_en, m.name_ja), {band_expr}, {order_expr}
-    ORDER BY t.municipality_code, {order_expr}
+        municipality_code,
+        municipality_name,
+        size_band,
+        {_percentile_select_columns()}
+    FROM agg
+    ORDER BY municipality_code, band_order
     """
     return query, params
 
 
 def build_snapshot_district_query(codes, district_limit=SNAPSHOT_DISTRICT_LIMIT_DEFAULT,
                                   extra_conditions=None, extra_params=None):
-    """Top districts across the selected municipalities, ranked by median
-    unit price (same ranking convention as /price-by-district)."""
+    """Top districts across the selected municipalities, ranked by median unit price."""
     where, params = _snapshot_where(
         codes,
         extra_conditions,
         extra_params,
-        extra_first_conditions=[f"{_normalize_expr('t.district_name')} IS NOT NULL"],
+        extra_first_conditions=[
+            "t.district_name IS NOT NULL",
+            "t.district_name != ''",
+        ],
     )
-    district_expr = _normalize_expr("t.district_name")
     query = f"""
+    WITH agg AS (
+        SELECT
+            t.municipality_code,
+            COALESCE(m.name_en, m.name_ja) as municipality_name,
+            t.district_name as district_name,
+            {_percentile_agg_columns()}
+        FROM transactions t
+        JOIN municipalities m ON m.code = t.municipality_code
+        {where}
+        GROUP BY t.municipality_code, COALESCE(m.name_en, m.name_ja), t.district_name
+    )
     SELECT
-        t.municipality_code,
-        COALESCE(m.name_en, m.name_ja) as municipality_name,
-        {district_expr} as district_name,
-        {_percentile_columns()}
-    FROM transactions t
-    JOIN municipalities m ON m.code = t.municipality_code
-    {where}
-    GROUP BY t.municipality_code, COALESCE(m.name_en, m.name_ja), {district_expr}
+        municipality_code,
+        municipality_name,
+        district_name,
+        {_percentile_select_columns()}
+    FROM agg
     ORDER BY unit_price_p50 DESC NULLS LAST
     LIMIT %s
     """

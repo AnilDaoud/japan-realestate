@@ -1,0 +1,182 @@
+"""Area Comparison tab: Wards/Cities, YoY growth, Tokyo ward choropleth, and All-Japan prefecture map."""
+
+from typing import Any, Dict
+
+import plotly.express as px
+import streamlit as st
+
+from dashboard.formatting import convert_series_fx, get_unit_label
+from dashboard.maps import render_prefecture_choropleth, render_tokyo_ward_choropleth
+from dashboard.queries import get_area_comparison_data, get_prefecture_comparison_data
+
+
+def render_areas_tab(filters: Dict[str, Any], ctx: Dict[str, Any]) -> None:
+    pref_name = ctx["prefecture_name"]
+    pref_code = filters.get("prefecture_code")
+    currency = ctx["currency"]
+    use_tsubo = ctx["use_tsubo"]
+    current_fx_rate = ctx["current_fx_rate"]
+    year_range = filters.get("year_range", (2005, 2026))
+    unit_label = get_unit_label(currency, use_tsubo)
+
+    st.subheader(f"Area Comparison: {pref_name}")
+
+    ctrl1, ctrl2, ctrl3 = st.columns([1.4, 1.4, 1.2])
+    with ctrl1:
+        scope_mode = st.radio(
+            "Geographic Scope",
+            options=[f"Within {pref_name}", "All Japan (47 Prefectures)"],
+            horizontal=True,
+            key="area_scope_mode",
+        )
+    with ctrl2:
+        area_mode = st.radio(
+            "Price Data",
+            options=[f"Latest Year ({year_range[1]})", f"Full Period ({year_range[0]}-{year_range[1]})"],
+            index=0,
+            horizontal=True,
+            key="area_mode",
+        )
+    with ctrl3:
+        metric_mode = st.radio(
+            "Color / Rank By",
+            options=["Median Price", "YoY % Change"],
+            horizontal=True,
+            key="area_metric_mode",
+        )
+
+    use_latest_only = area_mode.startswith("Latest")
+    is_national = scope_mode.startswith("All Japan")
+
+    if is_national:
+        with st.spinner("Loading all-Japan prefecture comparison..."):
+            area_data = get_prefecture_comparison_data(filters, latest_only=use_latest_only)
+        area_label = "Prefecture"
+    else:
+        with st.spinner("Loading area comparison data..."):
+            area_data = get_area_comparison_data(filters, latest_only=use_latest_only)
+        area_label = "Ward / City"
+
+    if area_data.empty:
+        st.warning("No data available for selected filters")
+        return
+
+    area_data = area_data.copy()
+    area_data["display_median"] = convert_series_fx(
+        area_data,
+        "median_price_m2",
+        currency=currency,
+        current_fx_rate=current_fx_rate,
+        use_tsubo=use_tsubo,
+        is_unit_price=True,
+        year_col=None,
+    )
+    area_data["display_avg"] = convert_series_fx(
+        area_data,
+        "avg_price_m2",
+        currency=currency,
+        current_fx_rate=current_fx_rate,
+        use_tsubo=use_tsubo,
+        is_unit_price=True,
+        year_col=None,
+    )
+
+    use_yoy = metric_mode == "YoY % Change"
+    value_col = "yoy_pct" if use_yoy else "display_median"
+    color_label = f"YoY % ({year_range[1]} vs {year_range[1] - 1})" if use_yoy else unit_label
+    color_scale = "RdBu_r" if use_yoy else "RdYlGn_r"
+    midpoint = 0.0 if use_yoy else None
+
+    # Interactive Choropleth Map (All Japan, or Tokyo wards/cities)
+    if is_national:
+        map_df = area_data.dropna(subset=[value_col])
+        fig_map = render_prefecture_choropleth(
+            map_df,
+            value_col=value_col,
+            color_label=color_label,
+            title=f"Japan Prefectures — {color_label}",
+            color_scale=color_scale,
+            midpoint=midpoint,
+        )
+        if fig_map is not None:
+            st.plotly_chart(fig_map, width="stretch")
+    elif pref_code == "13":
+        map_df = area_data.dropna(subset=[value_col])
+        fig_map = render_tokyo_ward_choropleth(
+            map_df,
+            value_col=value_col,
+            color_label=color_label,
+            title=f"Tokyo Wards & Cities — {color_label}",
+            color_scale=color_scale,
+            midpoint=midpoint,
+        )
+        if fig_map is not None:
+            st.plotly_chart(fig_map, width="stretch")
+
+    # Bar chart
+    bar_df = area_data.dropna(subset=[value_col]).sort_values(value_col, ascending=False).head(30)
+    fig = px.bar(
+        bar_df,
+        x="name",
+        y=value_col,
+        color=value_col,
+        color_continuous_scale=color_scale,
+        color_continuous_midpoint=midpoint,
+        title=f"{metric_mode} by {area_label} ({color_label}) — {area_mode}",
+        labels={value_col: color_label, "name": area_label},
+        text="transactions",
+    )
+    fig.update_layout(xaxis_tickangle=-45, yaxis_tickformat=",", height=480, showlegend=False)
+    fig.update_traces(texttemplate="%{text:,}", textposition="outside")
+    st.plotly_chart(fig, width="stretch")
+
+    # Treemap
+    st.subheader("Price Treemap")
+    tree_df = area_data.dropna(subset=[value_col])
+    if not tree_df.empty:
+        fig2 = px.treemap(
+            tree_df,
+            path=["name"],
+            values="transactions",
+            color=value_col,
+            color_continuous_scale=color_scale,
+            color_continuous_midpoint=midpoint,
+            title=f"Transactions by {area_label} (color = {color_label})",
+        )
+        fig2.update_layout(height=480)
+        st.plotly_chart(fig2, width="stretch")
+
+    # Table & CSV Download
+    st.subheader(f"Data by {area_label}")
+    export_df = area_data[["name", "transactions", "display_median", "display_avg", "yoy_pct"]].copy()
+    export_df.columns = [
+        area_label,
+        "Transactions",
+        f"Median ({unit_label})",
+        f"Average ({unit_label})",
+        f"YoY % ({year_range[1]} vs {year_range[1] - 1})",
+    ]
+    yoy_col_name = export_df.columns[-1]
+
+    st.dataframe(
+        export_df.style.format(
+            {
+                "Transactions": "{:,.0f}",
+                f"Median ({unit_label})": "{:,.0f}",
+                f"Average ({unit_label})": "{:,.0f}",
+                yoy_col_name: "{:+.1f}%",
+            },
+            na_rep="N/A",
+        ),
+        width="stretch",
+        height=400,
+    )
+
+    period_tag = str(year_range[1]) if use_latest_only else f"{year_range[0]}-{year_range[1]}"
+    scope_tag = "all_japan" if is_national else pref_name
+    st.download_button(
+        label="📥 Download CSV",
+        data=export_df.to_csv(index=False),
+        file_name=f"area_prices_{scope_tag}_{currency}_{period_tag}.csv",
+        mime="text/csv",
+    )
