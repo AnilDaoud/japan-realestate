@@ -53,3 +53,6 @@ deploy/
 
 # Debug
 dbutils/debug/
+
+# ECharts custom build tooling
+tools/echarts/node_modules/

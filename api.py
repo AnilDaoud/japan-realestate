@@ -768,8 +768,8 @@ def get_stats_summary():
                 COUNT(DISTINCT NULLIF(district_name, '')) as districts,
                 MIN(transaction_year) as earliest_year,
                 MAX(transaction_year) as latest_year,
-                MIN(transaction_quarter) as earliest_quarter,
-                MAX(transaction_quarter) as latest_quarter
+                CAST(MIN(transaction_year * 10 + transaction_quarter) % 10 AS INTEGER) as earliest_quarter,
+                CAST(MAX(transaction_year * 10 + transaction_quarter) % 10 AS INTEGER) as latest_quarter
             FROM transactions
             """
         )

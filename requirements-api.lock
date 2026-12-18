@@ -12,7 +12,7 @@
 #
 # Verification after any bump:
 #   pip install --dry-run -r requirements-api.lock        # lock resolves
-#   python -m pip_audit -r requirements-api.lock          # CVEs, if pip-audit is installed
+#   docker run --rm -v "$PWD":/w -w /w python:3.11-slim sh -c "pip install -q pip-audit && pip-audit -r requirements-api.lock"  # CVEs (ad hoc container; not installed here)
 #   docker compose up -d --build && curl -fsS localhost:8000/health
 #   (then confirm DuckDB still opens data/mlit.duckdb and one rollback backup)
 #

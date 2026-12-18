@@ -3,8 +3,17 @@
 # Monthly MLIT ingest wrapper: build a side file, validate it, then swap it in.
 #
 # Flow (each phase logs its duration):
-#   preflight -> backup (+prune) -> build side file -> validate -> stop API, mv, start API
-#   -> health gate (rollback from backup on failure) -> success
+#   preflight -> backup (+prune) -> build side file -> validate -> mv (API keeps
+#   running; it reopens on the new inode) -> health gate
+#   (rollback from backup on failure) -> success
+#
+# The swap never stops the API: in-flight readers finish against the unlinked old
+# inode, and db.py drops its reference before reconnecting so DuckDB's Python
+# instance cache releases the old instance and opens the swapped-in file. The
+# gate additionally requires /stats/summary to report the build's total_records,
+# so an API still serving an old instance can never pass. Only a failed gate
+# triggers the rollback, and only a rollback whose own gate fails restarts the
+# API (once).
 #
 # Exit codes:
 #   0 ok | 1 lock held | 2 preflight/backup/build failure (incl. ingest exit 3)
@@ -44,6 +53,7 @@ RUN_MODE=""
 ALERT_SENT=0
 LOCK_ACQUIRED=0
 CONTAINER_STARTED=0
+EXPECTED_TOTAL=""
 
 log() {
   local level="$1"
@@ -239,14 +249,34 @@ validate() {
 }
 
 # ----------------------------------------------------------- phase: health gate
+# Read the build's authoritative record count so the gate can prove the API is
+# serving the swapped file rather than a still-referenced old instance.
+build_total() {
+  local out rc=0
+  out=$(docker compose run --rm --no-deps -T api python -c \
+    "import duckdb; print(duckdb.connect('/app/data/mlit.build.duckdb', read_only=True).execute('select total_records from mv_db_summary').fetchone()[0])" \
+    2>/dev/null) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    log WARNING "Could not read total_records from build (rc=$rc); gate stays count-blind"
+    return 0
+  fi
+  printf '%s\n' "$out" | tail -n1 | tr -d '[:space:]'
+}
+
 wait_healthy() {
   local tries="$1"
   local url="${2:-$API_HEALTH_URL}"
-  local i=0
+  local expected="${3-$EXPECTED_TOTAL}"
+  local i=0 body=""
   while [ "$i" -lt "$tries" ]; do
+    body=""
     if curl -fsS -m 4 -o /dev/null "$url" 2>/dev/null && \
-       curl -fsS -m 10 -o /dev/null "$API_STATS_URL" 2>/dev/null; then
-      return 0
+       body=$(curl -fsS -m 10 "$API_STATS_URL" 2>/dev/null); then
+      if [ -z "$expected" ] || \
+         printf '%s' "$body" | grep -Eq "\"total_records\"[[:space:]]*:[[:space:]]*$expected(,|})"; then
+        return 0
+      fi
+      log WARNING "Stats summary not yet reporting total_records=$expected"
     fi
     i=$((i + 1))
     sleep 2
@@ -260,16 +290,29 @@ wait_healthy_local() {
 
 rollback() {
   log ERROR "Rolling back to $(basename "$BACKUP_FILE")"
-  docker compose stop -t 10 api || true
+  # The API keeps running: it reopens on the restored inode on the next query.
   rm -rf "$RESTORE_FILE" "$RESTORE_FILE.tmp" "$RESTORE_FILE.wal"
   cp "$BACKUP_FILE" "$RESTORE_FILE.tmp" || return 1
   mv -f "$RESTORE_FILE.tmp" "$RESTORE_FILE" || return 1
   rm -rf "$DB_FILE.wal" "$DB_FILE.tmp"
   mv -f "$RESTORE_FILE" "$DB_FILE" || return 1
-  docker compose start api || docker compose up -d api || return 1
-  # Re-run the gate, but accept a healthy API on the real local endpoint as well:
-  # if INGEST_HEALTH_URL itself is misconfigured, the injected gate proves nothing
+  # The restored file's count is the backup's, not the swapped build's, so the
+  # count assertion must not apply to this gate.
+  EXPECTED_TOTAL=""
+  # Gate on the still-running API; only a failure there justifies a restart.
+  # The second gate accepts a healthy API on the real local endpoint as well: if
+  # INGEST_HEALTH_URL itself is misconfigured, the injected gate proves nothing
   # about the restored file, while the container's own healthcheck does.
+  if wait_healthy "$HEALTH_TRIES"; then
+    return 0
+  fi
+  log ERROR "Health gate failed after rollback; restarting japan-realestate-api once"
+  API_STOPPED=1
+  if ! { docker compose restart api >/dev/null 2>&1 || docker compose up -d api >/dev/null 2>&1; }; then
+    API_STOPPED=0
+    return 1
+  fi
+  API_STOPPED=0
   if wait_healthy "$HEALTH_TRIES"; then
     return 0
   fi
@@ -287,30 +330,30 @@ swap() {
   if [ -e "$BUILD_FILE.wal" ]; then
     die 2 "Refusing to swap: $BUILD_FILE.wal exists (unclean ingest exit)"
   fi
-  log INFO "Stopping japan-realestate-api for swap"
-  # Mark first: if `stop` partially fails the trap must still restart the API.
-  API_STOPPED=1
-  docker compose stop -t 10 api || die 2 "Failed to stop api"
+  # Learn the build's record count before it replaces the live file; the gate
+  # asserts it afterwards so an API still serving an old instance cannot pass.
+  EXPECTED_TOTAL="$(build_total)"
+  if [ -n "$EXPECTED_TOTAL" ]; then
+    log INFO "Expected total_records after swap: $EXPECTED_TOTAL"
+  fi
   rm -rf "$DB_FILE.wal" "$DB_FILE.tmp" "$BUILD_FILE.tmp"
+  # No API stop: readers keep the unlinked old inode until their in-flight
+  # queries finish, and db.py reopens on the new (st_ino, mtime_ns) after
+  # dropping its reference so DuckDB's instance cache opens the new file.
   mv -f "$BUILD_FILE" "$DB_FILE" || die 2 "Atomic swap failed"
   log INFO "Swapped build into $DB_FILE in $((SECONDS - t0))s"
 
   local h0=$SECONDS
-  docker compose start api || die 4 "Failed to start api after swap"
-  API_STOPPED=0
   if wait_healthy "$HEALTH_TRIES"; then
     log INFO "Health gate ok in $((SECONDS - h0))s"
     return 0
   fi
   log ERROR "Health gate failed after swap"
-  API_STOPPED=1
   if rollback; then
-    API_STOPPED=0
     RUN_STATUS="failure"
     alert failure "health gate failed after swap; rolled back to backup"
     die 4 "Health gate failed after swap; rolled back"
   fi
-  API_STOPPED=1
   alert failure "health gate failed after swap and rollback failed"
   die 5 "Health gate failed after swap and rollback also failed"
 }

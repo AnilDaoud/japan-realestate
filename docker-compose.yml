@@ -5,7 +5,8 @@
 #
 # DuckDB database file is stored at ./data/mlit.duckdb (mounted into /app/data).
 # Ingestion builds a side file (./data/mlit.build.duckdb) and swaps it in with a
-# brief API stop/start; see dbutils/run_monthly_ingest.sh.
+# plain mv while the API keeps running (it reopens on the new inode); see
+# dbutils/run_monthly_ingest.sh.
 # To run ingestion manually:
 #   ./dbutils/run_monthly_ingest.sh --incremental
 #

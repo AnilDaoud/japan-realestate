@@ -1,0 +1,15 @@
+{
+  "name": "echarts-custom-build",
+  "private": true,
+  "version": "1.0.0",
+  "description": "One-shot tree-shaken ECharts bundle for web/vendor/echarts.custom.js (committed output; echarts.min.js header reports 5.6.1 but npm's latest 5.x dist is 5.6.0 — built against 5.6.0)",
+  "scripts": {
+    "build": "esbuild entry.js --bundle --minify --format=iife --global-name=echarts --outfile=../../web/vendor/echarts.custom.js"
+  },
+  "dependencies": {
+    "echarts": "5.6.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.24.0"
+  }
+}
