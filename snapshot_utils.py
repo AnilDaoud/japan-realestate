@@ -2,8 +2,8 @@
 Area Snapshot Shared SQL Helpers
 ================================
 Shared query builders for the Area Snapshot feature. Used by both the FastAPI
-backend (``api.py``) and the Streamlit dashboard (``app.py``) so the REST
-endpoint and the dashboard tab compute identical distributions:
+backend (``api.py``) and the dashboard router (``dashboard_api.py``) so the
+REST endpoint and the vanilla-JS dashboard tab compute identical distributions:
 p25/p50/p75/p90 for total price and unit price per municipality, broken down
 by property segment and condominium size band, plus top districts ranked by
 median unit price.
@@ -46,7 +46,7 @@ SNAPSHOT_MUNICIPALITY_KEYS = (
     "avg_area_m2",
 )
 
-_MUNICIPALITY_CODE_RE = re.compile(r"^\d{1,5}$")
+_MUNICIPALITY_CODE_RE = re.compile(r"^\d{5}$")
 
 _BASE_CONDITIONS = [
     "t.trade_price IS NOT NULL",
@@ -77,9 +77,9 @@ def parse_municipality_codes(value):
         item = item.strip()
         if not item:
             continue
-        if not _MUNICIPALITY_CODE_RE.match(item):
+        if not _MUNICIPALITY_CODE_RE.fullmatch(item):
             raise ValueError(
-                f"Invalid municipality code: '{item}' (expected 1-5 digits, e.g. '47201')"
+                f"Invalid municipality code: '{item}' (expected 5 digits, e.g. '47201')"
             )
         if item not in codes:
             codes.append(item)

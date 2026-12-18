@@ -22,9 +22,14 @@ class _UTCFormatter(logging.Formatter):
     converter = time.gmtime
 
 
-_handler = logging.StreamHandler()
-_handler.setFormatter(_UTCFormatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%SZ"))
-logging.basicConfig(level=logging.INFO, handlers=[_handler], force=True)
+def setup_logging(level: int = logging.INFO) -> None:
+    """Configure root logging once (YYYY-MM-DDTHH:MM:SSZ LEVEL <message>)."""
+    handler = logging.StreamHandler()
+    handler.setFormatter(
+        _UTCFormatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%SZ")
+    )
+    logging.basicConfig(level=level, handlers=[handler], force=True)
+
 
 logger = logging.getLogger(__name__)
 
@@ -39,8 +44,8 @@ _last_cleanup: float = 0.0
 
 RATE_LIMIT_PER_MINUTE = 100  # 100 requests per minute per IP
 RATE_LIMIT_WINDOW = 60  # 1 minute window (seconds)
-CLEANUP_INTERVAL = 60  # Sweep stale IPs at most once per minute
-CLEANUP_SIZE_THRESHOLD = 1000
+CLEANUP_INTERVAL = 5  # Sweep stale IPs at most once every 5 seconds
+MAX_BUCKETS = 50_000  # Hard cap on tracked client buckets
 
 
 def parse_trusted_proxies(raw: Optional[str] = None) -> List[IPNetwork]:
@@ -80,9 +85,14 @@ def _valid_ip(value: str) -> bool:
 
 
 def _sweep_stale_ips(now: float, cutoff: float) -> None:
-    """Evict expired timestamps and empty IP buckets to bound memory."""
+    """Evict expired timestamps and empty IP buckets to bound memory.
+
+    Runs at most once every ``CLEANUP_INTERVAL`` seconds regardless of bucket
+    count, so a flood of distinct client keys cannot trigger an O(n) sweep on
+    every request.
+    """
     global _last_cleanup
-    if now - _last_cleanup < CLEANUP_INTERVAL and len(request_counts) < CLEANUP_SIZE_THRESHOLD:
+    if now - _last_cleanup < CLEANUP_INTERVAL:
         return
     _last_cleanup = now
     for ip in list(request_counts.keys()):
@@ -91,6 +101,32 @@ def _sweep_stale_ips(now: float, cutoff: float) -> None:
             dq.popleft()
         if not dq:
             del request_counts[ip]
+
+
+def _evict_oldest_buckets() -> None:
+    """Drop the least-recently-active buckets once the hard cap is exceeded."""
+    overflow = len(request_counts) - MAX_BUCKETS
+    if overflow <= 0:
+        return
+    oldest = sorted(request_counts, key=lambda k: request_counts[k][-1] if request_counts[k] else 0.0)
+    for ip in oldest[:overflow]:
+        request_counts.pop(ip, None)
+
+
+def bucket_key(client_ip: str) -> str:
+    """Normalize a client IP to its rate-limit bucket key.
+
+    IPv6 clients are keyed by their /64 prefix: a single subscriber can rotate
+    freely inside that block, so per-address keying is both a rate-limit bypass
+    and cheap memory/CPU pressure.
+    """
+    try:
+        addr = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return client_ip
+    if isinstance(addr, ipaddress.IPv6Address):
+        return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+    return str(addr)
 
 
 def check_rate_limit(client_ip: str) -> Tuple[bool, Dict[str, str]]:
@@ -103,7 +139,8 @@ def check_rate_limit(client_ip: str) -> Tuple[bool, Dict[str, str]]:
 
     _sweep_stale_ips(now, cutoff)
 
-    dq = request_counts[client_ip]
+    key = bucket_key(client_ip)
+    dq = request_counts[key]
     while dq and dq[0] <= cutoff:
         dq.popleft()
 
@@ -115,10 +152,12 @@ def check_rate_limit(client_ip: str) -> Tuple[bool, Dict[str, str]]:
             "X-RateLimit-Limit": str(RATE_LIMIT_PER_MINUTE),
             "X-RateLimit-Remaining": "0",
             "X-RateLimit-Reset": str(reset_time),
+            "Retry-After": str(max(1, reset_time - int(now))),
         }
         return False, headers
 
     dq.append(now)
+    _evict_oldest_buckets()
     reset_time = int(dq[0] + RATE_LIMIT_WINDOW)
     headers = {
         "X-RateLimit-Limit": str(RATE_LIMIT_PER_MINUTE),
@@ -180,13 +219,7 @@ def add_rate_limit_middleware(app: FastAPI) -> None:
 
     @app.middleware("http")
     async def rate_limit_middleware(request: Request, call_next):
-        root_path = request.scope.get("root_path", "").rstrip("/")
-        if root_path and request.url.path == root_path:
-            route_path = "/"
-        elif root_path and request.url.path.startswith(root_path + "/"):
-            route_path = request.url.path[len(root_path):]
-        else:
-            route_path = request.url.path
+        route_path = resolve_route_path(request)
         if route_path == "/health" or route_path == "/v2" or route_path.startswith("/v2/"):
             return await call_next(request)
 

@@ -17,6 +17,8 @@ Usage:
 import argparse
 from datetime import date, datetime, timezone
 import hashlib
+import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -181,8 +183,14 @@ FETCH_ERRORS = 0
 # Replace-quarter guard: skip the delete when the fetch looks suspiciously small.
 REPLACE_GUARD_MIN_EXISTING = 20
 REPLACE_GUARD_MIN_RATIO = 0.5
-REPLACE_FETCH_ATTEMPTS = 3
-REPLACE_FETCH_RETRY_SLEEP = 5
+# Retry a transient MLIT error rather than discarding a multi-hour build.
+REPLACE_FETCH_ATTEMPTS = 5
+REPLACE_FETCH_RETRY_SLEEP = 10
+
+# metadata key holding the (year, quarter) pairs this run replaced wholesale, so
+# validate_build (a separate process over the build file) can exempt exactly those
+# quarters instead of guessing from row-count deltas.
+METADATA_REPLACED_QUARTERS_KEY = "replaced_quarters"
 
 PROPERTY_TYPE_MAP = {
     "Pre-owned Condominiums": 1,
@@ -283,7 +291,7 @@ def generate_record_hash(record: Dict[str, Any]) -> str:
 
 
 def categorize_price(price: Optional[int]) -> Optional[str]:
-    """Mirror PostgreSQL categorize_price() trigger helper."""
+    """Bucket a total price (JPY) into the band labels used by mv_* summaries."""
     if price is None:
         return None
     if price < 10_000_000:
@@ -304,7 +312,7 @@ def categorize_price(price: Optional[int]) -> Optional[str]:
 
 
 def categorize_area(area: Optional[float]) -> Optional[str]:
-    """Mirror PostgreSQL categorize_area() trigger helper."""
+    """Bucket a floor area (m²) into the size bands used by mv_* summaries."""
     if area is None:
         return None
     if area < 30:
@@ -321,7 +329,7 @@ def categorize_area(area: Optional[float]) -> Optional[str]:
 
 
 def categorize_age(age: Optional[int]) -> Optional[str]:
-    """Mirror PostgreSQL categorize_age() trigger helper."""
+    """Bucket a building age (years) into the age bands used by mv_* summaries."""
     if age is None:
         return None
     if age < 5:
@@ -497,19 +505,24 @@ def insert_transactions(conn, records: List[Dict[str, Any]], prefecture_code: st
     if not records:
         return 0
 
+    # The record hash covers only municipality/district/price/area/period/year/type,
+    # so genuinely distinct sales can share it (e.g. identical land plots). Keep the
+    # first occurrence on the plain hash and suffix later ones with "#k" so every
+    # occurrence stays insertable and the NOT EXISTS check below still works.
     seen_municipalities: Dict[str, str] = {}
-    deduped_records: List[Dict[str, Any]] = []
-    seen_hashes = set()
+    hash_occurrences: Dict[str, int] = {}
+    prepared_records: List[Dict[str, Any]] = []
     for record in records:
         muni_code = record.get("municipality_code")
         if muni_code and len(muni_code) == 5 and muni_code not in seen_municipalities:
             seen_municipalities[muni_code] = record.get("municipality_name", "")
         sh = record.get("source_hash")
-        if sh and sh in seen_hashes:
-            continue
         if sh:
-            seen_hashes.add(sh)
-        deduped_records.append(record)
+            k = hash_occurrences.get(sh, 0)
+            hash_occurrences[sh] = k + 1
+            if k:
+                record = dict(record, source_hash=f"{sh}#{k}")
+        prepared_records.append(record)
 
     ensure_municipalities_batch(conn, seen_municipalities, prefecture_code)
 
@@ -518,7 +531,7 @@ def insert_transactions(conn, records: List[Dict[str, Any]], prefecture_code: st
     col_list = ", ".join(columns)
     stage_select_cols = ", ".join(f"s.{col}" for col in columns)
     placeholders = ", ".join(["?"] * len(columns))
-    values = [tuple(record.get(col) for col in columns) for record in deduped_records]
+    values = [tuple(record.get(col) for col in columns) for record in prepared_records]
 
     conn.execute("BEGIN TRANSACTION")
     try:
@@ -788,7 +801,7 @@ def ingest_incremental(client: MLITApiClient, conn, lookback: int = 2):
     if year is None:
         print("WARNING: No recent data available. Refreshing summaries only.")
         refresh_fx_rates(conn)
-        return 0
+        return 0, []
 
     lookback = max(1, int(lookback))
     targets = []
@@ -825,12 +838,59 @@ def ingest_incremental(client: MLITApiClient, conn, lookback: int = 2):
     # Also refresh FX rates
     print("\nRefreshing FX rates...")
     refresh_fx_rates(conn)
-    return total
+    return total, targets
 
 
-def refresh_views_and_metadata(conn, inserted_count: Optional[int] = None):
-    """Rebuild all 10 mv_* summary tables, record pipeline metadata, and checkpoint."""
+def reorder_transactions(conn, logger: Optional["logging.Logger"] = None) -> None:
+    """Rewrite ``transactions`` in analytic order so zonemaps can prune filters.
+
+    Rows arrive prefecture-by-year with replace-quarter appends and delete/insert
+    leaves dead row-group space, so the table is rebuilt sorted by
+    (prefecture, municipality, year, quarter, id). Needs ~2x the DB size in free
+    disk; the wrapper preflight already requires 3x. Never call it on the live DB.
+    """
+    log = logger or logging.getLogger(__name__)
+    t0 = time.monotonic()
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        conn.execute("DROP TABLE IF EXISTS transactions_new")
+        conn.execute(
+            """
+            CREATE TABLE transactions_new AS
+            SELECT * FROM transactions
+            ORDER BY prefecture_code, municipality_code, transaction_year,
+                     transaction_quarter, id
+            """
+        )
+        conn.execute("DROP TABLE transactions")
+        conn.execute("ALTER TABLE transactions_new RENAME TO transactions")
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:  # noqa: BLE001 - best-effort rollback of a broken connection
+            pass
+        raise
+    conn.execute("CHECKPOINT")
+    log.info("Rewrote transactions in analytic order in %.2fs", time.monotonic() - t0)
+
+
+def refresh_views_and_metadata(
+    conn,
+    inserted_count: Optional[int] = None,
+    replaced_quarters: Optional[List[tuple]] = None,
+):
+    """Rewrite transactions in filter-friendly order, rebuild all 10 mv_* summary
+    tables, record pipeline metadata, and checkpoint.
+
+    ``replaced_quarters`` is the explicit set of (year, quarter) slices this run
+    replaced wholesale (incremental path only). It is persisted so
+    ``validate_build`` exempts exactly those quarters from the 2% per-year check.
+    Every other mode (full/recent-years/year/refresh-*) clears the key: no
+    wholesale replacement happened, so no year may be exempt.
+    """
     logger = configure_utc_logging()
+    reorder_transactions(conn, logger)
     logger.info("Rebuilding mv_* summary tables and recording pipeline metadata")
     refresh_summary_tables(conn, logger)
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -851,6 +911,22 @@ def refresh_views_and_metadata(conn, inserted_count: Optional[int] = None):
             """,
             [str(inserted_count)],
         )
+    if replaced_quarters:
+        conn.execute(
+            """
+            INSERT INTO metadata (key, value, updated_at)
+            VALUES (?, ?, NOW())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+            """,
+            [
+                METADATA_REPLACED_QUARTERS_KEY,
+                json.dumps([[int(y), int(q)] for y, q in replaced_quarters]),
+            ],
+        )
+    else:
+        conn.execute(
+            "DELETE FROM metadata WHERE key = ?", [METADATA_REPLACED_QUARTERS_KEY]
+        )
     conn.execute("CHECKPOINT")
     logger.info("Summary tables and metadata refreshed.")
 
@@ -859,7 +935,7 @@ def refresh_views_and_metadata(conn, inserted_count: Optional[int] = None):
 # FX RATE REFRESH
 # =============================================================================
 
-FX_API_BASE = "https://api.frankfurter.app"
+FX_API_BASE = "https://api.frankfurter.dev/v1"
 FX_CURRENCIES = ["USD", "EUR", "GBP"]
 
 
@@ -893,9 +969,11 @@ def fetch_fx_rates_batch(rate_date: date, currencies: List[str], max_retries: in
 
 
 def refresh_fx_rates(conn, start_year: int = 2005):
-    """Refresh FX rates in the database - fetch any missing rates."""
-    current_year = date.today().year
-    current_quarter = (date.today().month - 1) // 3 + 1
+    """Refresh FX rates in the database - fetch missing rates and the current quarter."""
+    global FETCH_ERRORS
+    today = date.today()
+    current_year = today.year
+    current_quarter = (today.month - 1) // 3 + 1
 
     # Generate all year/quarter combinations
     quarters_to_check = []
@@ -911,14 +989,26 @@ def refresh_fx_rates(conn, start_year: int = 2005):
     rates_to_insert = []
 
     for year, quarter in quarters_to_check:
-        missing_currencies = [c for c in FX_CURRENCIES if (c, year, quarter) not in existing]
-        if not missing_currencies:
-            continue
+        is_current_quarter = (year, quarter) == (current_year, current_quarter)
+        if is_current_quarter:
+            # The mid-quarter probe date is often in the future and a stored current
+            # quarter rate would otherwise never be refreshed, so always re-fetch it.
+            currencies = list(FX_CURRENCIES)
+            month = (quarter - 1) * 3 + 2
+            rate_date = min(date(year, month, 15), today)
+        else:
+            currencies = [c for c in FX_CURRENCIES if (c, year, quarter) not in existing]
+            if not currencies:
+                continue
+            month = (quarter - 1) * 3 + 2
+            rate_date = date(year, month, 15)
 
-        month = (quarter - 1) * 3 + 2
-        rate_date = date(year, month, 15)
-        fetched = fetch_fx_rates_batch(rate_date, missing_currencies)
+        fetched = fetch_fx_rates_batch(rate_date, currencies)
 
+        for currency in currencies:
+            if currency not in fetched:
+                FETCH_ERRORS += 1
+                print(f"  Warning: No {year} Q{quarter} {currency} rate for {rate_date}")
         for currency, rate in fetched.items():
             rates_to_insert.append((currency, year, quarter, rate, rate_date))
             print(f"  Fetched {year} Q{quarter} {currency}: {rate:.8f}")
@@ -982,6 +1072,149 @@ def validate_build(build_path: str, baseline_path: str) -> int:
             print(
                 f"VALIDATE FAIL: build has {build_rows} transactions, "
                 f"below 98% of baseline {base_rows}"
+            )
+            return 4
+
+        # Duplicate check: one row per occurrence hash.
+        try:
+            distinct_hashes = int(
+                _scalar(build, "SELECT COUNT(DISTINCT source_hash) FROM transactions")
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"VALIDATE FAIL: cannot count distinct source_hash: {e}")
+            return 4
+        if distinct_hashes != build_rows:
+            print(
+                f"VALIDATE FAIL: build has {build_rows} rows but only "
+                f"{distinct_hashes} distinct source_hash values"
+            )
+            return 4
+
+        # Per-year regression check. Only the quarters this run explicitly
+        # replaced wholesale (persisted as metadata.replaced_quarters by the
+        # incremental path) may change; every other year must stay within 2% of
+        # the baseline. A full/recent-years/year run persists no replaced-quarter
+        # list, so no year is exempt. The REPLACE_GUARD_MIN_RATIO screen below
+        # still rejects a replaced slice that collapsed.
+        try:
+            build_quarters = {
+                (int(row[0]), None if row[1] is None else int(row[1])): int(row[2])
+                for row in build.execute(
+                    "SELECT transaction_year, transaction_quarter, COUNT(*) "
+                    "FROM transactions GROUP BY 1, 2"
+                ).fetchall()
+            }
+            base_quarters = {
+                (int(row[0]), None if row[1] is None else int(row[1])): int(row[2])
+                for row in baseline.execute(
+                    "SELECT transaction_year, transaction_quarter, COUNT(*) "
+                    "FROM transactions GROUP BY 1, 2"
+                ).fetchall()
+            }
+        except Exception as e:  # noqa: BLE001
+            print(f"VALIDATE FAIL: cannot count transactions per quarter: {e}")
+            return 4
+
+        def _replaced_quarters(conn) -> set:
+            """(year, quarter) pairs the ingest run replaced wholesale."""
+            try:
+                rows = conn.execute(
+                    "SELECT value FROM metadata WHERE key = ?",
+                    [METADATA_REPLACED_QUARTERS_KEY],
+                ).fetchall()
+            except Exception:  # noqa: BLE001 - missing metadata table means no list
+                return set()
+            if not rows or not rows[0][0]:
+                return set()
+            try:
+                parsed = json.loads(rows[0][0])
+            except (TypeError, ValueError):
+                print(
+                    f"VALIDATE FAIL: metadata.{METADATA_REPLACED_QUARTERS_KEY} is not valid JSON"
+                )
+                raise
+            replaced = set()
+            for item in parsed:
+                if not isinstance(item, (list, tuple)) or len(item) != 2:
+                    print(
+                        f"VALIDATE FAIL: metadata.{METADATA_REPLACED_QUARTERS_KEY} "
+                        f"has a malformed entry: {item!r}"
+                    )
+                    raise ValueError("malformed replaced_quarters entry")
+                try:
+                    replaced.add((int(item[0]), int(item[1])))
+                except (TypeError, ValueError):
+                    print(
+                        f"VALIDATE FAIL: metadata.{METADATA_REPLACED_QUARTERS_KEY} "
+                        f"has a malformed entry: {item!r}"
+                    )
+                    raise ValueError("malformed replaced_quarters entry")
+            return replaced
+
+        try:
+            replaced_quarters = _replaced_quarters(build)
+        except (TypeError, ValueError):
+            return 4
+
+        exempt_quarters = set(replaced_quarters)
+        for key, base_count in base_quarters.items():
+            build_count = build_quarters.get(key, 0)
+            if build_count < base_count * REPLACE_GUARD_MIN_RATIO:
+                # Below the replaced-quarter guard: a lost slice, not a revision.
+                print(
+                    f"VALIDATE FAIL: {key[0]} Q{key[1]} has {build_count} transactions, "
+                    f"below {REPLACE_GUARD_MIN_RATIO:.0%} of baseline {base_count}"
+                )
+                return 4
+
+        # Annual regression check over the untouched quarters only: replaced
+        # quarters are already screened by the guard above, so summing every
+        # other quarter keeps a partially revised year honest.
+        base_years: Dict[int, int] = {}
+        build_years: Dict[int, int] = {}
+        for key, base_count in base_quarters.items():
+            if key in exempt_quarters:
+                continue
+            year = key[0]
+            base_years[year] = base_years.get(year, 0) + base_count
+            build_years[year] = build_years.get(year, 0) + build_quarters.get(key, 0)
+        for year, base_count in sorted(base_years.items()):
+            if base_count <= 0:
+                continue
+            build_count = build_years.get(year, 0)
+            if build_count < base_count * 0.98:
+                print(
+                    f"VALIDATE FAIL: year {year} has {build_count} transactions, "
+                    f"below 98% of baseline {base_count}"
+                )
+                return 4
+
+        # mv_db_summary must agree with the base table.
+        try:
+            total_records = int(
+                _scalar(build, "SELECT total_records FROM mv_db_summary")
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"VALIDATE FAIL: cannot read mv_db_summary.total_records: {e}")
+            return 4
+        if total_records != build_rows:
+            print(
+                f"VALIDATE FAIL: mv_db_summary.total_records {total_records} "
+                f"!= transactions count {build_rows}"
+            )
+            return 4
+
+        # FX coverage must never shrink.
+        try:
+            build_fx = int(_scalar(build, "SELECT COUNT(*) FROM fx_rates"))
+            base_fx = int(_scalar(baseline, "SELECT COUNT(*) FROM fx_rates"))
+        except Exception as e:  # noqa: BLE001
+            print(f"VALIDATE FAIL: cannot count fx_rates: {e}")
+            return 4
+        if build_fx < base_fx:
+            print(
+                f"VALIDATE FAIL: build has {build_fx} fx_rates rows, "
+                f"below baseline {base_fx}"
             )
             return 4
 
@@ -1099,6 +1332,10 @@ def main():
         if args.refresh_fx_only:
             print("Refreshing FX rates...")
             refresh_fx_rates(conn)
+            if FETCH_ERRORS:
+                # Warn only: a single missing currency must not block the swap of an
+                # otherwise valid refresh, but it must not be silent either.
+                print(f"WARNING: {FETCH_ERRORS} fetch error(s) during FX refresh")
             return
 
         if args.refresh_views:
@@ -1132,8 +1369,10 @@ def main():
             refresh_views_and_metadata(conn, total)
 
         elif args.incremental:
-            total = ingest_incremental(client, conn, lookback=args.lookback_quarters)
-            refresh_views_and_metadata(conn, total)
+            total, replaced_quarters = ingest_incremental(
+                client, conn, lookback=args.lookback_quarters
+            )
+            refresh_views_and_metadata(conn, total, replaced_quarters=replaced_quarters)
 
         elif args.year:
             prefectures = [args.prefecture] if args.prefecture else sorted(set(PREFECTURE_CODES.values()))

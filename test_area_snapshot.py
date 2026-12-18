@@ -51,13 +51,13 @@ class TestParseMunicipalityCodes:
             parse_municipality_codes(value)
 
     def test_rejects_too_many_codes(self):
-        too_many = ",".join(str(1000 + i) for i in range(MAX_SNAPSHOT_MUNICIPALITIES + 1))
+        too_many = ",".join(str(10000 + i) for i in range(MAX_SNAPSHOT_MUNICIPALITIES + 1))
         with pytest.raises(ValueError, match="Too many municipality codes"):
             parse_municipality_codes(too_many)
 
     def test_accepts_max_number_of_codes(self):
-        codes = ",".join(str(1000 + i) for i in range(MAX_SNAPSHOT_MUNICIPALITIES))
-        assert parse_municipality_codes(codes) == ["1000", "1001", "1002"]
+        codes = ",".join(str(10000 + i) for i in range(MAX_SNAPSHOT_MUNICIPALITIES))
+        assert parse_municipality_codes(codes) == ["10000", "10001", "10002"]
 
 
 # =============================================================================
@@ -186,7 +186,7 @@ class TestAreaSnapshotEndpoint:
 
     def test_rejects_too_many_codes_with_400(self, client):
         resp = client.get(
-            "/area-snapshot", params={"municipality_codes": "1000,1001,1002,1003"}
+            "/area-snapshot", params={"municipality_codes": "10000,10001,10002,10003"}
         )
         assert resp.status_code == 400
         assert "Too many" in resp.json()["detail"]

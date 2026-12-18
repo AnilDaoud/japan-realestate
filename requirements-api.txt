@@ -1,3 +1,8 @@
+# Allowed version RANGES for the API (source of truth for what may be bumped).
+#
+# The Docker image installs requirements-api.lock (exact pins, including
+# transitive deps) — NOT this file. After changing a range here, regenerate the
+# lock and rebuild; see the header of requirements-api.lock for the procedure.
 fastapi>=0.115.0,<1.0.0
 uvicorn>=0.30.0,<1.0.0
 httpx>=0.27.0,<1.0.0

@@ -12,8 +12,12 @@ ARG APP_GID=1010
 RUN groupadd -g ${APP_GID} appuser \
     && useradd -u ${APP_UID} -g ${APP_GID} --create-home --shell /bin/bash appuser
 
-COPY requirements-api.txt .
-RUN pip install --no-cache-dir -r requirements-api.txt
+# Install from the exact-pinned lock (requirements-api.lock), not the open ranges
+# in requirements-api.txt: a DuckDB minor upgrade can change the on-disk format
+# and make existing backups unreadable for a rollback. Bump deliberately, then
+# verify with `pip install --dry-run -r requirements-api.lock` and `pip-audit`.
+COPY requirements-api.txt requirements-api.lock ./
+RUN pip install --no-cache-dir -r requirements-api.lock
 
 COPY api.py api_security.py dashboard_api.py db.py http_cache.py mcp_server.py snapshot_utils.py ./
 COPY web/ ./web/

@@ -37,7 +37,7 @@ def configure_utc_logging(level: int = logging.INFO) -> logging.Logger:
 
 
 def create_base_tables(con) -> None:
-    """Create clean DuckDB base tables mirroring the active PostgreSQL schema."""
+    """Create the DuckDB base tables (normalized MLIT transaction data)."""
     con.execute(
         """
         CREATE TABLE IF NOT EXISTS prefectures (
@@ -189,6 +189,7 @@ _SUMMARY_STATEMENTS = [
           AND t.area_m2 NOT IN (9999, 8888)
           AND t.trade_price IS NOT NULL
           AND t.trade_price >= 1000
+          AND t.transaction_quarter IS NOT NULL
         GROUP BY
             m.code,
             m.name_en,
@@ -271,6 +272,7 @@ _SUMMARY_STATEMENTS = [
               AND t.area_m2 NOT IN (9999, 8888)
               AND t.trade_price IS NOT NULL
               AND t.trade_price >= 1000
+              AND t.transaction_quarter IS NOT NULL
         )
         SELECT
             prefecture_code,

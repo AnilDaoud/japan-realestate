@@ -23,6 +23,7 @@ from snapshot_utils import CONDO_PROPERTY_TYPE
 QualityFilter = Literal["exclude_critical", "include_all", "only_suspicious"]
 CurrencyCode = Literal["JPY", "USD", "EUR", "GBP"]
 FiniteOptFloat = Annotated[Optional[float], Query(allow_inf_nan=False)]
+YearInt = Annotated[Optional[int], Query(ge=1900, le=2100)]
 
 TSUBO_TO_M2 = 3.30579
 
@@ -78,7 +79,7 @@ _AUDIT_ISSUE_CONDITIONS = {
 }
 
 _PREF_CODE_RE = re.compile(r"^\d{2}$")
-_MUNI_CODE_RE = re.compile(r"^\d{1,5}$")
+_MUNI_CODE_RE = re.compile(r"^\d{5}$")
 
 _DISTRICT_CACHE_MAX = 128
 _DISTRICT_CACHE_TTL = 3600
@@ -157,10 +158,10 @@ def _parse_muni_codes(raw: Optional[str], max_items: int = 50) -> List[str]:
         token = item.strip()
         if not token:
             continue
-        if not _MUNI_CODE_RE.match(token):
+        if not _MUNI_CODE_RE.fullmatch(token):
             raise HTTPException(
                 status_code=400,
-                detail=f"Invalid municipality code '{token}' (expected 1-5 digits)",
+                detail=f"Invalid municipality code '{token}' (expected 5 digits)",
             )
         if token not in codes:
             codes.append(token)
@@ -1065,10 +1066,10 @@ def create_dashboard_router(
         property_types: Optional[str] = None,
         structures: Optional[str] = None,
         floor_plans: Optional[str] = None,
-        year_min: Optional[int] = None,
-        year_max: Optional[int] = None,
-        building_year_min: Optional[int] = None,
-        building_year_max: Optional[int] = None,
+        year_min: YearInt = None,
+        year_max: YearInt = None,
+        building_year_min: YearInt = None,
+        building_year_max: YearInt = None,
         price_min: FiniteOptFloat = None,
         price_max: FiniteOptFloat = None,
         unit_price_min: FiniteOptFloat = None,
@@ -1197,10 +1198,10 @@ def create_dashboard_router(
         property_types: Optional[str] = None,
         structures: Optional[str] = None,
         floor_plans: Optional[str] = None,
-        year_min: Optional[int] = None,
-        year_max: Optional[int] = None,
-        building_year_min: Optional[int] = None,
-        building_year_max: Optional[int] = None,
+        year_min: YearInt = None,
+        year_max: YearInt = None,
+        building_year_min: YearInt = None,
+        building_year_max: YearInt = None,
         price_min: FiniteOptFloat = None,
         price_max: FiniteOptFloat = None,
         unit_price_min: FiniteOptFloat = None,
@@ -1430,10 +1431,10 @@ def create_dashboard_router(
         property_types: Optional[str] = None,
         structures: Optional[str] = None,
         floor_plans: Optional[str] = None,
-        year_min: Optional[int] = None,
-        year_max: Optional[int] = None,
-        building_year_min: Optional[int] = None,
-        building_year_max: Optional[int] = None,
+        year_min: YearInt = None,
+        year_max: YearInt = None,
+        building_year_min: YearInt = None,
+        building_year_max: YearInt = None,
         price_min: FiniteOptFloat = None,
         price_max: FiniteOptFloat = None,
         unit_price_min: FiniteOptFloat = None,
@@ -1568,10 +1569,10 @@ def create_dashboard_router(
         property_types: Optional[str] = None,
         structures: Optional[str] = None,
         floor_plans: Optional[str] = None,
-        year_min: Optional[int] = None,
-        year_max: Optional[int] = None,
-        building_year_min: Optional[int] = None,
-        building_year_max: Optional[int] = None,
+        year_min: YearInt = None,
+        year_max: YearInt = None,
+        building_year_min: YearInt = None,
+        building_year_max: YearInt = None,
         price_min: FiniteOptFloat = None,
         price_max: FiniteOptFloat = None,
         unit_price_min: FiniteOptFloat = None,
@@ -1582,7 +1583,11 @@ def create_dashboard_router(
         limit: Annotated[int, Query(ge=100, le=5000)] = 5000,
         total_matching: Optional[Annotated[int, Query(ge=0)]] = None,
     ):
-        """Sampled scatter data using modulo stride on large result sets."""
+        """Scatter data sampled deterministically with ORDER BY HASH(t.id)."""
+        # ``total_matching`` is accepted for frontend compatibility only: it is
+        # client-supplied and no longer drives sampling. A deterministic hash
+        # order gives an unbiased, stable sample without a scan-order LIMIT.
+        _ = total_matching
         filters = _parse_filters(
             prefecture_code=prefecture_code,
             municipality_codes=municipality_codes,
@@ -1618,21 +1623,13 @@ def create_dashboard_router(
             t.municipality_code,
             t.structure
         """
-        if total_matching is not None and total_matching > limit * 3:
-            stride = max(2, int(total_matching // limit))
-            conds.append("MOD(t.id, ?) = 0")
-            params.extend([stride, limit])
-            order_sql = ""
-        else:
-            params.append(limit)
-            order_sql = "ORDER BY RANDOM()"
-
+        params.append(limit)
         rows = run_query(
             f"""
             SELECT {select}
             FROM transactions t
             WHERE {" AND ".join(conds)}
-            {order_sql}
+            ORDER BY HASH(t.id)
             LIMIT ?
             """,
             tuple(params),
@@ -1667,10 +1664,10 @@ def create_dashboard_router(
         property_types: Optional[str] = None,
         structures: Optional[str] = None,
         floor_plans: Optional[str] = None,
-        year_min: Optional[int] = None,
-        year_max: Optional[int] = None,
-        building_year_min: Optional[int] = None,
-        building_year_max: Optional[int] = None,
+        year_min: YearInt = None,
+        year_max: YearInt = None,
+        building_year_min: YearInt = None,
+        building_year_max: YearInt = None,
         price_min: FiniteOptFloat = None,
         price_max: FiniteOptFloat = None,
         unit_price_min: FiniteOptFloat = None,
@@ -1986,10 +1983,10 @@ def create_dashboard_router(
         property_types: Optional[str] = None,
         structures: Optional[str] = None,
         floor_plans: Optional[str] = None,
-        year_min: Optional[int] = None,
-        year_max: Optional[int] = None,
-        building_year_min: Optional[int] = None,
-        building_year_max: Optional[int] = None,
+        year_min: YearInt = None,
+        year_max: YearInt = None,
+        building_year_min: YearInt = None,
+        building_year_max: YearInt = None,
         price_min: FiniteOptFloat = None,
         price_max: FiniteOptFloat = None,
         unit_price_min: FiniteOptFloat = None,
@@ -2172,10 +2169,10 @@ def create_dashboard_router(
         property_types: Optional[str] = None,
         structures: Optional[str] = None,
         floor_plans: Optional[str] = None,
-        year_min: Optional[int] = None,
-        year_max: Optional[int] = None,
-        building_year_min: Optional[int] = None,
-        building_year_max: Optional[int] = None,
+        year_min: YearInt = None,
+        year_max: YearInt = None,
+        building_year_min: YearInt = None,
+        building_year_max: YearInt = None,
         price_min: FiniteOptFloat = None,
         price_max: FiniteOptFloat = None,
         unit_price_min: FiniteOptFloat = None,
@@ -2246,10 +2243,10 @@ def create_dashboard_router(
         property_types: Optional[str] = None,
         structures: Optional[str] = None,
         floor_plans: Optional[str] = None,
-        year_min: Optional[int] = None,
-        year_max: Optional[int] = None,
-        building_year_min: Optional[int] = None,
-        building_year_max: Optional[int] = None,
+        year_min: YearInt = None,
+        year_max: YearInt = None,
+        building_year_min: YearInt = None,
+        building_year_max: YearInt = None,
         price_min: FiniteOptFloat = None,
         price_max: FiniteOptFloat = None,
         unit_price_min: FiniteOptFloat = None,
@@ -2356,9 +2353,9 @@ def create_dashboard_router(
     ):
         """Time-adjusted IQR property valuation, listing check, and optional hedonic OLS."""
         code = municipality_code.strip()
-        if not _MUNI_CODE_RE.match(code):
+        if not _MUNI_CODE_RE.fullmatch(code):
             raise HTTPException(
-                status_code=400, detail="Invalid municipality_code (expected 1-5 digits)"
+                status_code=400, detail="Invalid municipality_code (expected 5 digits)"
             )
 
         yr_info = get_year_range() or {}
@@ -2577,9 +2574,9 @@ def create_dashboard_router(
     ):
         """Track condo value change combining market trend and empirical aging."""
         code = municipality_code.strip()
-        if not _MUNI_CODE_RE.match(code):
+        if not _MUNI_CODE_RE.fullmatch(code):
             raise HTTPException(
-                status_code=400, detail="Invalid municipality_code (expected 1-5 digits)"
+                status_code=400, detail="Invalid municipality_code (expected 5 digits)"
             )
 
         yr_info = get_year_range() or {}
@@ -2710,8 +2707,8 @@ def create_dashboard_router(
         quality_filter: QualityFilter = "exclude_critical",
         prefecture_code: Optional[str] = None,
         municipality_codes: Optional[str] = None,
-        year_min: Optional[int] = None,
-        year_max: Optional[int] = None,
+        year_min: YearInt = None,
+        year_max: YearInt = None,
     ):
         """Run one of the 15 curated macro/micro Insights queries."""
         if insight_key not in INSIGHT_KEYS:

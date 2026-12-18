@@ -6,14 +6,18 @@ at ``POST /mcp``), and standalone async HTTP wrappers for external callers.
 """
 
 import json
+import logging
 import os
 from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 
+logger = logging.getLogger(__name__)
+
 API_BASE_URL = os.environ.get("API_BASE_URL", "http://localhost:8000").rstrip("/")
 MCP_PROTOCOL_VERSION = "2025-03-26"
 MCP_SERVER_INFO = {"name": "japan-realestate", "version": "1.0.0"}
+MAX_BATCH_MESSAGES = 10
 
 # =============================================================================
 # SHARED FILTER SCHEMA FRAGMENT
@@ -190,7 +194,7 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "building_year": {
                     "type": "integer",
-                    "description": "Year built (optional; filters comparables within ±10 years of age)",
+                    "description": "Year built (optional; filters comparables within ±10 years of the subject's building year)",
                 },
                 "floor_plan": {
                     "type": "string",
@@ -283,6 +287,12 @@ def handle_jsonrpc_message(
     if isinstance(payload, list):
         if not payload:
             return _jsonrpc_error(None, -32600, "Invalid Request: empty batch")
+        if len(payload) > MAX_BATCH_MESSAGES:
+            return _jsonrpc_error(
+                None,
+                -32600,
+                f"Invalid Request: batch too large (max {MAX_BATCH_MESSAGES} messages)",
+            )
         responses = []
         for item in payload:
             resp = handle_jsonrpc_message(item, dispatch_tool)
@@ -354,12 +364,13 @@ def handle_jsonrpc_message(
                     "isError": True,
                 },
             }
-        except Exception as exc:
+        except Exception:
+            logger.exception("MCP tool %r failed", tool_name)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": f"Tool execution error: {exc}"}],
+                    "content": [{"type": "text", "text": "Tool execution error"}],
                     "isError": True,
                 },
             }

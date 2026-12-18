@@ -432,8 +432,8 @@ All data lives in `./data/mlit.duckdb` (bind-mounted into `/app/data/mlit.duckdb
 1. **Lock** — exclusive `flock` on `data/.ingest.lock` (exit 1 if another run holds it).
 2. **Preflight** — requires free space on `data/` of at least 3× the live file size (exit 2).
 3. **Backup** — copies live `data/mlit.duckdb` to `data/backups/mlit-YYYYMMDDTHHMMSSZ.duckdb` (written as `*.partial`, then renamed). Keeps the newest **3** backups.
-4. **Build** — copies that backup to `data/mlit.build.duckdb` and runs the ingest against it (`--db-path /app/data/mlit.build.duckdb`). The API stays **up** for the whole build.
-5. **Validate** — `ingest_data.py --validate build --baseline backup` (exit 3): row count must be ≥ 98% of the baseline, every `mv_*` table present and non-empty, `metadata.last_ingest_at` newer than the baseline's, and `MAX(transaction_year)` not older.
+4. **Build** — copies that backup to `data/mlit.build.duckdb` and runs the ingest against it (`--db-path /app/data/mlit.build.duckdb`). The API stays **up** for the whole build. At the end of the run the build's `transactions` table is rewritten sorted by `(prefecture_code, municipality_code, transaction_year, transaction_quarter, id)` so row-group zonemaps can prune filters (skipped for `--refresh-fx-only`; needs ~2× the DB size in free space).
+5. **Validate** — `ingest_data.py --validate build --baseline backup` (exit 3): row count must be ≥ 98% of the baseline; `COUNT(*)` must equal `COUNT(DISTINCT source_hash)`; every `mv_*` table present and non-empty; `mv_db_summary.total_records` must equal the `transactions` count; `fx_rates` must not shrink; each baseline year outside the replaced/revised quarters must stay within 2% of its baseline count; `metadata.last_ingest_at` newer than the baseline's; and `MAX(transaction_year)` not older.
 6. **Swap** — refuses if `mlit.build.duckdb.wal` exists, stops the API (`stop -t 10`), removes stale wal/tmp files, atomically `mv`s the build over `mlit.duckdb`, restarts the API. API downtime is normally 5–10 s.
 7. **Health gate** — polls `/health` plus the DB-backed `/stats/summary` (30 tries, 2 s apart). On failure it rolls back automatically (stop API, copy the backup over `mlit.duckdb`, start API, gate again) and exits 4; a failed rollback exits 5. If the configured `INGEST_HEALTH_URL` is itself unreachable, the rollback gate falls back to the default local endpoint so a healthy restore is not misreported as a failed rollback.
 
@@ -683,7 +683,17 @@ python -c "from api_client import APIClient; print(APIClient().get_stats_summary
 
 # Run unit tests (monkeypatched DB)
 python -m pytest test_area_snapshot.py -v
+
+# Dependency audit + lock resolution (run after any requirements bump)
+python -m pip_audit -r requirements-api.lock      # pip install pip-audit first
+pip install --dry-run -r requirements-api.lock    # proves the pins still resolve
 ```
+
+Runtime dependencies are pinned exactly in `requirements-api.lock` (installed by
+the Dockerfile); `requirements-api.txt` keeps the allowed version ranges and is
+the place to change a bound deliberately. DuckDB pins matter most — a minor
+upgrade can change the on-disk format and make the `backups/` copies unreadable
+for a rollback.
 
 ### Development Workflow
 

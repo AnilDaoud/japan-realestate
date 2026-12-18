@@ -177,7 +177,8 @@ backup() {
   local stamp
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   BACKUP_FILE="$BACKUP_DIR/mlit-$stamp.duckdb"
-  cp "$DB_FILE" "$BACKUP_FILE.partial" || die 2 "Backup copy failed"
+  cp --reflink=auto "$DB_FILE" "$BACKUP_FILE.partial" || cp "$DB_FILE" "$BACKUP_FILE.partial" || \
+    die 2 "Backup copy failed"
   mv -f "$BACKUP_FILE.partial" "$BACKUP_FILE" || die 2 "Backup rename failed"
   log INFO "Backup written: $BACKUP_FILE ($(stat -c %s "$BACKUP_FILE") bytes)"
 
@@ -186,7 +187,8 @@ backup() {
     log INFO "Pruned old backup: $(basename "$old")"
   done || true
 
-  cp "$BACKUP_FILE" "$BUILD_FILE" || die 2 "Build file copy failed"
+  cp --reflink=auto "$BACKUP_FILE" "$BUILD_FILE" || cp "$BACKUP_FILE" "$BUILD_FILE" || \
+    die 2 "Build file copy failed"
   log INFO "Build file staged from backup in $((SECONDS - t0))s"
 }
 
@@ -286,8 +288,9 @@ swap() {
     die 2 "Refusing to swap: $BUILD_FILE.wal exists (unclean ingest exit)"
   fi
   log INFO "Stopping japan-realestate-api for swap"
-  docker compose stop -t 10 api || die 2 "Failed to stop api"
+  # Mark first: if `stop` partially fails the trap must still restart the API.
   API_STOPPED=1
+  docker compose stop -t 10 api || die 2 "Failed to stop api"
   rm -rf "$DB_FILE.wal" "$DB_FILE.tmp" "$BUILD_FILE.tmp"
   mv -f "$BUILD_FILE" "$DB_FILE" || die 2 "Atomic swap failed"
   log INFO "Swapped build into $DB_FILE in $((SECONDS - t0))s"

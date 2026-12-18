@@ -1,0 +1,42 @@
+# Fully pinned runtime dependencies for the API image (Dockerfile installs THIS file).
+#
+# Why: a DuckDB minor upgrade can change the on-disk format of data/mlit.duckdb,
+# which would make existing backups unreadable for a rollback. Exact pins keep the
+# deployed image reproducible until a deliberate, verified bump.
+#
+# Source of truth for the allowed ranges: requirements-api.txt (keep in sync).
+# Captured from the running image (`docker compose exec api pip freeze`,
+# Python 3.11.18, 2026-12-18). Regenerate after a deliberate upgrade with:
+#   docker compose exec -T api pip freeze | grep -E '^[a-z0-9]' > requirements-api.lock.new
+# then re-add this header, rebuild and re-run the verification matrix.
+#
+# Verification after any bump:
+#   pip install --dry-run -r requirements-api.lock        # lock resolves
+#   python -m pip_audit -r requirements-api.lock          # CVEs, if pip-audit is installed
+#   docker compose up -d --build && curl -fsS localhost:8000/health
+#   (then confirm DuckDB still opens data/mlit.duckdb and one rollback backup)
+#
+# Transitive dependencies are included so the whole graph is pinned.
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+click==8.5.1
+duckdb==1.5.6
+fastapi==0.168.1
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.29.0
+idna==3.22
+opentelemetry-api==1.46.2
+packaging==26.4
+pydantic==2.14.4
+pydantic_core==2.50.5
+pytz==2026.6
+requests==2.34.2
+starlette==1.10.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+urllib3==2.8.1
+uvicorn==0.58.0

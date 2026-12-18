@@ -7,6 +7,7 @@ Run: uvicorn api:app --reload --port 8000
 """
 
 from contextlib import asynccontextmanager
+import json
 import os
 import re
 import threading
@@ -14,14 +15,19 @@ import time
 from datetime import datetime
 from typing import Annotated, Any, Callable, Dict, List, Literal, Optional
 
-from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from api_security import add_rate_limit_middleware, logger, resolve_route_path
-from dashboard_api import create_dashboard_router
+from api_security import (
+    add_rate_limit_middleware,
+    logger,
+    resolve_route_path,
+    setup_logging,
+)
+from dashboard_api import _PREF_CODE_RE, _escape_like, _validate_pref, create_dashboard_router
 from db import (
     SCHEMA_ERRORS,
     QueryTimeoutError,
@@ -50,6 +56,8 @@ from snapshot_utils import (
 # LIFESPAN
 # =============================================================================
 
+setup_logging()
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Connection is opened lazily on first DB access so unit tests that monkeypatch
@@ -72,9 +80,12 @@ app = FastAPI(
 
 # The HTTP response cache must be the INNERMOST middleware (registered first, since
 # Starlette builds the stack in reverse registration order). Rate limiting has to run
-# outside it so cache hits still count against the limit, and CORS must run outside it
-# so Access-Control-Allow-Origin / Vary are never baked into stored entries.
+# outside it so cache hits still count against the limit, and CORS must run outside
+# rate limiting so 429 responses still carry Access-Control-Allow-Origin / Vary.
 http_cache.install(app)
+
+add_rate_limit_middleware(app)
+logger.info("Rate limiting middleware enabled")
 
 allowed_origins = os.getenv("CORS_ORIGINS", "*").split(",")
 app.add_middleware(
@@ -83,23 +94,21 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[
+        "X-RateLimit-Limit",
+        "X-RateLimit-Remaining",
+        "X-RateLimit-Reset",
+        "Retry-After",
+        "X-Cache",
+        "ETag",
+    ],
 )
-
-add_rate_limit_middleware(app)
-logger.info("Rate limiting middleware enabled")
 
 
 @app.middleware("http")
 async def cache_control_middleware(request: Request, call_next):
     # Resolve route_path BEFORE call_next because Starlette Mount mutates scope["root_path"].
-    root_path = request.scope.get("root_path", "").rstrip("/")
-    raw_path = request.url.path
-    if root_path and raw_path == root_path:
-        route_path = "/"
-    elif root_path and raw_path.startswith(root_path + "/"):
-        route_path = raw_path[len(root_path):]
-    else:
-        route_path = raw_path
+    route_path = resolve_route_path(request)
     response = await call_next(request)
     if request.method in ("GET", "HEAD") and response.status_code == 200:
         if route_path.startswith("/v2/vendor/") or route_path.startswith("/v2/assets/"):
@@ -169,6 +178,23 @@ async def security_headers_middleware(request: Request, call_next):
 
 TSUBO_TO_M2 = 3.30579
 M2_TO_TSUBO = 1 / TSUBO_TO_M2
+
+# Query-parameter annotations shared by every filter-bearing endpoint.
+FiniteOptFloat = Annotated[Optional[float], Query(allow_inf_nan=False)]
+YearInt = Annotated[Optional[int], Query(ge=1900, le=2100)]
+
+MAX_CSV_LIST_ITEMS = 50
+_MUNI_CODE_PATTERN = r"\d{5}"
+_MUNI_CODE_FULL_RE = re.compile(rf"^{_MUNI_CODE_PATTERN}$")
+# CSV caps mirror build_filter_conditions: at most MAX_CSV_LIST_ITEMS codes.
+_MUNI_CODE_CSV_PATTERN = (
+    rf"^{_MUNI_CODE_PATTERN}(\s*,\s*{_MUNI_CODE_PATTERN}){{0,{MAX_CSV_LIST_ITEMS - 1}}}$"
+)
+_SNAPSHOT_MUNI_CODE_CSV_PATTERN = (
+    rf"^{_MUNI_CODE_PATTERN}(\s*,\s*{_MUNI_CODE_PATTERN})"
+    rf"{{0,{MAX_SNAPSHOT_MUNICIPALITIES - 1}}}$"
+)
+MAX_MCP_BODY_BYTES = 64 * 1024
 
 REFERENCE_CACHE_TTL = 3600
 _MAX_CACHE_ENTRIES = 512
@@ -297,6 +323,7 @@ def build_filter_conditions(
         return f"{table_alias}{name}"
 
     if prefecture_code:
+        prefecture_code = _validate_pref(prefecture_code)
         conditions.append(f"{col('prefecture_code')} = ?")
         params.append(prefecture_code)
 
@@ -310,6 +337,18 @@ def build_filter_conditions(
         valid_values = get_property_types() if (column == "property_type_raw" and value) else None
         parsed = parse_csv_values(value, valid_values)
         if parsed:
+            if len(parsed) > MAX_CSV_LIST_ITEMS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Too many values for {column} (max {MAX_CSV_LIST_ITEMS})",
+                )
+            if column == "municipality_code":
+                invalid = [c for c in parsed if not _MUNI_CODE_FULL_RE.fullmatch(c)]
+                if invalid:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Invalid municipality_codes (expected 5-digit codes)",
+                    )
             placeholders = ",".join(["?"] * len(parsed))
             conditions.append(f"{col(column)} IN ({placeholders})")
             params.extend(parsed)
@@ -390,6 +429,10 @@ def get_prefectures():
 @app.get("/municipalities")
 def get_municipalities(prefecture_code: str):
     """Get municipalities for a prefecture."""
+    pref = _validate_pref(prefecture_code)
+    if pref is None:
+        raise HTTPException(status_code=400, detail="Invalid prefecture_code (expected 2 digits, e.g. '13')")
+
     def _load():
         return run_query(
             """
@@ -400,9 +443,9 @@ def get_municipalities(prefecture_code: str):
             WHERE prefecture_code = ?
             ORDER BY municipality_name
             """,
-            (prefecture_code,),
+            (pref,),
         )
-    return _cached(f"municipalities:{prefecture_code}", _load)
+    return _cached(f"municipalities:{pref}", _load)
 
 
 @app.get("/districts")
@@ -411,8 +454,8 @@ def get_districts(municipality_codes: str):
     raw_codes = [c.strip() for c in municipality_codes.split(",") if c.strip()]
     if not raw_codes:
         raise HTTPException(status_code=400, detail="municipality_codes is required")
-    if len(raw_codes) > 50 or any(not re.fullmatch(r"\d{1,5}", c) for c in raw_codes):
-        raise HTTPException(status_code=400, detail="Invalid municipality_codes (expected 1-5 digit codes)")
+    if len(raw_codes) > 50 or any(not re.fullmatch(r"\d{5}", c) for c in raw_codes):
+        raise HTTPException(status_code=400, detail="Invalid municipality_codes (expected 5-digit codes)")
     codes = tuple(sorted(set(raw_codes)))
     cache_key = f"districts:{','.join(codes)}"
 
@@ -456,10 +499,11 @@ def _get_filter_option_values(filter_type: str, fallback_column: str) -> List[st
             rows = run_query(
                 "SELECT name FROM mv_filter_options WHERE filter_type = ? AND name IS NOT NULL AND name != '' ORDER BY name",
                 (filter_type,),
+                reraise_schema_errors=True,
             )
             if rows:
                 return [r["name"] for r in rows]
-        except Exception:
+        except SCHEMA_ERRORS:
             logger.warning("mv_filter_options unavailable for %s; falling back to transactions", filter_type)
         rows = run_query(
             f"""
@@ -497,11 +541,12 @@ def get_year_range():
     def _load():
         try:
             rows = run_query(
-                "SELECT min_transaction_year as min_year, max_transaction_year as max_year FROM mv_year_ranges"
+                "SELECT min_transaction_year as min_year, max_transaction_year as max_year FROM mv_year_ranges",
+                reraise_schema_errors=True,
             )
             if rows and rows[0].get("min_year") is not None:
                 return rows[0]
-        except Exception:
+        except SCHEMA_ERRORS:
             logger.warning("mv_year_ranges unavailable; falling back to transactions")
         rows = run_query(
             "SELECT MIN(transaction_year) as min_year, MAX(transaction_year) as max_year FROM transactions"
@@ -516,11 +561,12 @@ def get_building_year_range():
     def _load():
         try:
             rows = run_query(
-                "SELECT min_building_year as min_year, max_building_year as max_year FROM mv_year_ranges"
+                "SELECT min_building_year as min_year, max_building_year as max_year FROM mv_year_ranges",
+                reraise_schema_errors=True,
             )
             if rows and rows[0].get("min_year") is not None:
                 return rows[0]
-        except Exception:
+        except SCHEMA_ERRORS:
             logger.warning("mv_year_ranges unavailable; falling back to transactions")
         rows = run_query(
             """
@@ -547,11 +593,12 @@ def get_db_stats():
                 SELECT transaction_year, transaction_quarter, count
                 FROM mv_quarterly_counts
                 ORDER BY transaction_year DESC, transaction_quarter DESC NULLS LAST
-                """
+                """,
+                reraise_schema_errors=True,
             )
             if rows:
                 return rows
-        except Exception:
+        except SCHEMA_ERRORS:
             logger.warning("mv_quarterly_counts unavailable; falling back to transactions")
         return run_query(
             """
@@ -574,11 +621,12 @@ def get_stats_summary():
                 SELECT total_records, prefectures, municipalities, districts,
                        earliest_year, latest_year, earliest_quarter, latest_quarter
                 FROM mv_db_summary
-                """
+                """,
+                reraise_schema_errors=True,
             )
             if rows and rows[0].get("total_records"):
                 return rows[0]
-        except Exception:
+        except SCHEMA_ERRORS:
             logger.warning("mv_db_summary unavailable; falling back to transactions")
         rows = run_query(
             """
@@ -610,18 +658,18 @@ def get_transactions(
     property_types: Optional[str] = None,
     structures: Optional[str] = None,
     floor_plans: Optional[str] = None,
-    year_min: Optional[int] = None,
-    year_max: Optional[int] = None,
-    price_min: Optional[float] = None,
-    price_max: Optional[float] = None,
-    area_min: Optional[float] = None,
-    area_max: Optional[float] = None,
-    building_year_min: Optional[int] = None,
-    building_year_max: Optional[int] = None,
-    unit_price_min: Optional[float] = None,
-    unit_price_max: Optional[float] = None,
-    limit: Annotated[int, Query(le=10000)] = 1000,
-    offset: int = 0,
+    year_min: YearInt = None,
+    year_max: YearInt = None,
+    price_min: FiniteOptFloat = None,
+    price_max: FiniteOptFloat = None,
+    area_min: FiniteOptFloat = None,
+    area_max: FiniteOptFloat = None,
+    building_year_min: YearInt = None,
+    building_year_max: YearInt = None,
+    unit_price_min: FiniteOptFloat = None,
+    unit_price_max: FiniteOptFloat = None,
+    limit: Annotated[int, Query(ge=1, le=10000)] = 1000,
+    offset: Annotated[int, Query(ge=0, le=100000)] = 0,
 ):
     """Query transactions with flexible filters."""
     limit = max(1, min(limit, 10000))
@@ -673,16 +721,16 @@ def get_price_trends(
     property_types: Optional[str] = None,
     structures: Optional[str] = None,
     floor_plans: Optional[str] = None,
-    year_min: Optional[int] = None,
-    year_max: Optional[int] = None,
-    price_min: Optional[float] = None,
-    price_max: Optional[float] = None,
-    area_min: Optional[float] = None,
-    area_max: Optional[float] = None,
-    building_year_min: Optional[int] = None,
-    building_year_max: Optional[int] = None,
-    unit_price_min: Optional[float] = None,
-    unit_price_max: Optional[float] = None,
+    year_min: YearInt = None,
+    year_max: YearInt = None,
+    price_min: FiniteOptFloat = None,
+    price_max: FiniteOptFloat = None,
+    area_min: FiniteOptFloat = None,
+    area_max: FiniteOptFloat = None,
+    building_year_min: YearInt = None,
+    building_year_max: YearInt = None,
+    unit_price_min: FiniteOptFloat = None,
+    unit_price_max: FiniteOptFloat = None,
     frequency: Annotated[str, Query(pattern="^(Quarterly|Yearly)$")] = "Quarterly",
 ):
     """Get historical price trends."""
@@ -820,16 +868,16 @@ def get_median_price(
     property_types: Optional[str] = None,
     structures: Optional[str] = None,
     floor_plans: Optional[str] = None,
-    year_min: Optional[int] = None,
-    year_max: Optional[int] = None,
-    price_min: Optional[float] = None,
-    price_max: Optional[float] = None,
-    area_min: Optional[float] = None,
-    area_max: Optional[float] = None,
-    building_year_min: Optional[int] = None,
-    building_year_max: Optional[int] = None,
-    unit_price_min: Optional[float] = None,
-    unit_price_max: Optional[float] = None,
+    year_min: YearInt = None,
+    year_max: YearInt = None,
+    price_min: FiniteOptFloat = None,
+    price_max: FiniteOptFloat = None,
+    area_min: FiniteOptFloat = None,
+    area_max: FiniteOptFloat = None,
+    building_year_min: YearInt = None,
+    building_year_max: YearInt = None,
+    unit_price_min: FiniteOptFloat = None,
+    unit_price_max: FiniteOptFloat = None,
 ):
     """Get median price for an area."""
     conditions, params = build_filter_conditions(
@@ -875,16 +923,16 @@ def get_price_by_district(
     property_types: Optional[str] = None,
     structures: Optional[str] = None,
     floor_plans: Optional[str] = None,
-    year_min: Optional[int] = None,
-    year_max: Optional[int] = None,
-    price_min: Optional[float] = None,
-    price_max: Optional[float] = None,
-    area_min: Optional[float] = None,
-    area_max: Optional[float] = None,
-    building_year_min: Optional[int] = None,
-    building_year_max: Optional[int] = None,
-    unit_price_min: Optional[float] = None,
-    unit_price_max: Optional[float] = None,
+    year_min: YearInt = None,
+    year_max: YearInt = None,
+    price_min: FiniteOptFloat = None,
+    price_max: FiniteOptFloat = None,
+    area_min: FiniteOptFloat = None,
+    area_max: FiniteOptFloat = None,
+    building_year_min: YearInt = None,
+    building_year_max: YearInt = None,
+    unit_price_min: FiniteOptFloat = None,
+    unit_price_max: FiniteOptFloat = None,
     limit: Annotated[int, Query(le=500)] = 50,
 ):
     """Get median prices grouped by district."""
@@ -940,16 +988,16 @@ def get_area_snapshot(
     property_types: Optional[str] = None,
     structures: Optional[str] = None,
     floor_plans: Optional[str] = None,
-    year_min: Optional[int] = None,
-    year_max: Optional[int] = None,
-    price_min: Optional[float] = None,
-    price_max: Optional[float] = None,
-    area_min: Optional[float] = None,
-    area_max: Optional[float] = None,
-    building_year_min: Optional[int] = None,
-    building_year_max: Optional[int] = None,
-    unit_price_min: Optional[float] = None,
-    unit_price_max: Optional[float] = None,
+    year_min: YearInt = None,
+    year_max: YearInt = None,
+    price_min: FiniteOptFloat = None,
+    price_max: FiniteOptFloat = None,
+    area_min: FiniteOptFloat = None,
+    area_max: FiniteOptFloat = None,
+    building_year_min: YearInt = None,
+    building_year_max: YearInt = None,
+    unit_price_min: FiniteOptFloat = None,
+    unit_price_max: FiniteOptFloat = None,
     district_limit: Annotated[int, Query(le=SNAPSHOT_DISTRICT_LIMIT_MAX)] = SNAPSHOT_DISTRICT_LIMIT_DEFAULT,
 ):
     """Get a one-stop Area Snapshot for up to 3 municipalities."""
@@ -1028,23 +1076,23 @@ def get_area_snapshot(
     }
 
 
-_MUNI_CODE_RE = re.compile(r"^\d{1,5}$")
+_MUNI_CODE_RE = re.compile(r"^\d{5}$")
 
 
 @app.get("/valuation")
 def get_valuation(
     municipality_code: str,
-    area_m2: Annotated[float, Query(gt=0, le=5000)],
+    area_m2: Annotated[float, Query(gt=0, le=5000, allow_inf_nan=False)],
     property_type: str = CONDO_PROPERTY_TYPE,
-    building_year: Optional[int] = None,
+    building_year: YearInt = None,
     floor_plan: Optional[str] = None,
     district_name: Optional[str] = None,
-    listing_price: Optional[Annotated[float, Query(gt=0)]] = None,
+    listing_price: Optional[Annotated[float, Query(gt=0, allow_inf_nan=False)]] = None,
 ):
     """Estimate market value (p25/p50/p75) from recent comparable sales."""
     code = municipality_code.strip()
-    if not _MUNI_CODE_RE.match(code):
-        raise HTTPException(status_code=400, detail="Invalid municipality_code (expected 1-5 digits)")
+    if not _MUNI_CODE_RE.fullmatch(code):
+        raise HTTPException(status_code=400, detail="Invalid municipality_code (expected 5 digits)")
 
     yr_info = get_year_range()
     max_year = yr_info.get("max_year") or datetime.now().year
@@ -1060,18 +1108,17 @@ def get_valuation(
     params: List[Any] = [code, property_type, min_year, area_m2 * 0.7, area_m2 * 1.3]
 
     if building_year is not None:
-        age = max_year - building_year
         conditions.append("t.building_year IS NOT NULL")
-        conditions.append("(t.transaction_year - t.building_year) BETWEEN ? AND ?")
-        params.extend([max(0, age - 10), age + 10])
+        conditions.append("t.building_year BETWEEN ? AND ?")
+        params.extend([building_year - 10, building_year + 10])
 
     if floor_plan:
         conditions.append("t.floor_plan = ?")
         params.append(floor_plan.strip())
 
     if district_name:
-        conditions.append("t.district_name ILIKE ?")
-        params.append(f"%{district_name.strip()}%")
+        conditions.append("t.district_name ILIKE ? ESCAPE '\\'")
+        params.append(f"%{_escape_like(district_name.strip())}%")
 
     where_sql = " WHERE " + " AND ".join(conditions)
 
@@ -1191,27 +1238,27 @@ def health_check():
 class _BaseFilterArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    prefecture_code: Optional[str] = None
-    municipality_codes: Optional[str] = None
+    prefecture_code: Optional[str] = Field(default=None, pattern=_PREF_CODE_RE.pattern)
+    municipality_codes: Optional[str] = Field(default=None, pattern=_MUNI_CODE_CSV_PATTERN)
     districts: Optional[str] = None
     property_types: Optional[str] = None
     structures: Optional[str] = None
     floor_plans: Optional[str] = None
-    year_min: Optional[int] = None
-    year_max: Optional[int] = None
-    price_min: Optional[float] = None
-    price_max: Optional[float] = None
-    area_min: Optional[float] = None
-    area_max: Optional[float] = None
-    building_year_min: Optional[int] = None
-    building_year_max: Optional[int] = None
-    unit_price_min: Optional[float] = None
-    unit_price_max: Optional[float] = None
+    year_min: Optional[int] = Field(default=None, ge=1900, le=2100)
+    year_max: Optional[int] = Field(default=None, ge=1900, le=2100)
+    price_min: Optional[float] = Field(default=None, allow_inf_nan=False)
+    price_max: Optional[float] = Field(default=None, allow_inf_nan=False)
+    area_min: Optional[float] = Field(default=None, allow_inf_nan=False)
+    area_max: Optional[float] = Field(default=None, allow_inf_nan=False)
+    building_year_min: Optional[int] = Field(default=None, ge=1900, le=2100)
+    building_year_max: Optional[int] = Field(default=None, ge=1900, le=2100)
+    unit_price_min: Optional[float] = Field(default=None, allow_inf_nan=False)
+    unit_price_max: Optional[float] = Field(default=None, allow_inf_nan=False)
 
 
 class _SearchTransactionsArgs(_BaseFilterArgs):
     limit: int = Field(default=1000, ge=1, le=10000)
-    offset: int = Field(default=0, ge=0)
+    offset: int = Field(default=0, ge=0, le=100000)
 
 
 class _PriceTrendsArgs(_BaseFilterArgs):
@@ -1223,38 +1270,67 @@ class _DistrictPricesArgs(_BaseFilterArgs):
 
 
 class _AreaSnapshotArgs(_BaseFilterArgs):
-    municipality_codes: str
+    municipality_codes: str = Field(pattern=_SNAPSHOT_MUNI_CODE_CSV_PATTERN)
     district_limit: int = Field(default=SNAPSHOT_DISTRICT_LIMIT_DEFAULT, ge=1, le=SNAPSHOT_DISTRICT_LIMIT_MAX)
 
 
 class _ValuationArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    municipality_code: str
-    area_m2: float = Field(gt=0, le=5000)
+    municipality_code: str = Field(pattern=_MUNI_CODE_FULL_RE.pattern)
+    area_m2: float = Field(gt=0, le=5000, allow_inf_nan=False)
     property_type: str = CONDO_PROPERTY_TYPE
-    building_year: Optional[int] = None
+    building_year: Optional[int] = Field(default=None, ge=1900, le=2100)
     floor_plan: Optional[str] = None
     district_name: Optional[str] = None
-    listing_price: Optional[float] = Field(default=None, gt=0)
+    listing_price: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 class _PrefectureArg(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    prefecture_code: str
+    prefecture_code: str = Field(pattern=_PREF_CODE_RE.pattern)
 
 
 class _MunicipalitiesArg(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    municipality_codes: str
+    municipality_codes: str = Field(pattern=_MUNI_CODE_CSV_PATTERN)
 
 
 class _EmptyArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+# Every MCP tool is read-only, so results are memoized in the shared TTL cache
+# (same TTL/settings as _cached's defaults) rather than re-running heavy queries.
+_READ_ONLY_MCP_TOOLS = frozenset(
+    {
+        "search_transactions",
+        "get_price_trends",
+        "get_district_prices",
+        "get_median_price",
+        "get_area_snapshot",
+        "estimate_property_value",
+        "list_prefectures",
+        "list_municipalities",
+        "list_districts",
+        "list_property_types",
+        "list_structures",
+        "list_floor_plans",
+        "get_statistics",
+    }
+)
+
+
 def _dispatch_mcp_tool(tool_name: str, params: Dict[str, Any]) -> Any:
     """Validate tool parameters via Pydantic and execute the corresponding handler."""
+    if tool_name in _READ_ONLY_MCP_TOOLS:
+        key = f"mcp:{tool_name}:{json.dumps(params, sort_keys=True)}"
+        return _cached(key, lambda: _execute_mcp_tool(tool_name, params))
+    return _execute_mcp_tool(tool_name, params)
+
+
+def _execute_mcp_tool(tool_name: str, params: Dict[str, Any]) -> Any:
+    """Run one MCP tool (cache miss path for _dispatch_mcp_tool)."""
     try:
         if tool_name == "search_transactions":
             args = _SearchTransactionsArgs(**params)
@@ -1301,10 +1377,61 @@ def _dispatch_mcp_tool(tool_name: str, params: Dict[str, Any]) -> Any:
     raise KeyError(tool_name)
 
 
+def _mcp_request_too_large_response() -> JSONResponse:
+    """JSON-RPC error for a body over MAX_MCP_BODY_BYTES (status code preserved)."""
+    return JSONResponse(
+        status_code=413,
+        content={
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {
+                "code": -32600,
+                "message": f"Invalid Request: body exceeds {MAX_MCP_BODY_BYTES} bytes",
+            },
+        },
+    )
+
+
 @app.post("/mcp")
 @app.post("/mcp/")
-def mcp_jsonrpc_endpoint(payload: Any = Body(...)):
+async def mcp_jsonrpc_endpoint(request: Request):
     """Standards-compliant MCP Streamable HTTP JSON-RPC 2.0 endpoint."""
+    # Bound the body before and after reading: Content-Length can be absent
+    # (chunked) or lie, so the actual byte length is the authoritative cap.
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared_length = int(content_length)
+        except ValueError:
+            declared_length = 0
+        if declared_length > MAX_MCP_BODY_BYTES:
+            return _mcp_request_too_large_response()
+    # Stream with a hard byte cap so chunked or missing Content-Length bodies
+    # are never buffered past MAX_MCP_BODY_BYTES before rejection.
+    raw_body = bytearray()
+    try:
+        async for chunk in request.stream():
+            raw_body.extend(chunk)
+            if len(raw_body) > MAX_MCP_BODY_BYTES:
+                return _mcp_request_too_large_response()
+    except ValueError:
+        return JSONResponse(
+            content={
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: malformed Content-Length"},
+            }
+        )
+    try:
+        payload = json.loads(raw_body)
+    except (TypeError, ValueError):
+        return JSONResponse(
+            content={
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": "Parse error: invalid JSON"},
+            }
+        )
     response_body = handle_jsonrpc_message(payload, _dispatch_mcp_tool)
     if response_body is None:
         return Response(status_code=202)
