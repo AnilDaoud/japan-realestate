@@ -7,6 +7,7 @@ Run: uvicorn api:app --reload --port 8000
 """
 
 from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -20,6 +21,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.datastructures import MutableHeaders
+from starlette.middleware.gzip import GZipMiddleware
 
 from api_security import (
     add_rate_limit_middleware,
@@ -58,10 +61,81 @@ from snapshot_utils import (
 
 setup_logging()
 
+_WARMUP_PATHS = (
+    "/dashboard/bootstrap",
+    "/prefectures",
+    "/property-types",
+    "/structures",
+    "/floor-plans",
+    "/year-range",
+    "/building-year-range",
+    "/stats",
+    "/stats/summary",
+)
+
+
+def _warm_reference_caches(port: int, attempts: int = 30, delay: float = 1.0) -> None:
+    """Prefetch the cheap reference endpoints after a restart / DB swap.
+
+    The API is restarted briefly around every ingest, which leaves both the
+    HTTP cache and the in-process TTL cache cold: the first browser then pays
+    for them serially. This runs off the event loop in a daemon thread and
+    retries until uvicorn is actually accepting connections.
+    """
+    import urllib.error
+    import urllib.request
+
+    for _ in range(attempts):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2).read()
+            break
+        except (urllib.error.URLError, OSError):
+            time.sleep(delay)
+    else:
+        logger.info("Cache warmup skipped: API did not become ready in time")
+        return
+
+    started = time.time()
+    for path in _WARMUP_PATHS:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=30) as resp:
+                resp.read()
+        except Exception:  # never let warmup failures affect the server
+            logger.warning("Cache warmup failed for %s", path)
+    logger.info("Cache warmup finished in %.2fs", time.time() - started)
+
+
+_WARMUP_DEFAULT_PORT = 8000
+
+
+def _run_warmup(port: int) -> None:
+    """Thread entry point: warm-up failures must never escape the thread."""
+    try:
+        _warm_reference_caches(port)
+    except Exception:  # pragma: no cover - defensive; warmup is best-effort
+        logger.exception("Cache warmup thread failed")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Connection is opened lazily on first DB access so unit tests that monkeypatch
     # run_query never attempt to open a real DuckDB file at startup.
+    if os.environ.get("API_WARMUP_DISABLED", "").lower() not in {"1", "true", "yes"}:
+        # A malformed API_WARMUP_PORT disables warm-up instead of failing startup.
+        raw_port = os.environ.get("API_WARMUP_PORT", str(_WARMUP_DEFAULT_PORT))
+        try:
+            warmup_port = int(raw_port)
+        except (TypeError, ValueError):
+            logger.warning(
+                "Cache warmup disabled: invalid API_WARMUP_PORT=%r", raw_port
+            )
+        else:
+            threading.Thread(
+                target=_run_warmup,
+                args=(warmup_port,),
+                name="cache-warmup",
+                daemon=True,
+            ).start()
     yield
     close_connection()
 
@@ -105,24 +179,6 @@ app.add_middleware(
 )
 
 
-@app.middleware("http")
-async def cache_control_middleware(request: Request, call_next):
-    # Resolve route_path BEFORE call_next because Starlette Mount mutates scope["root_path"].
-    route_path = resolve_route_path(request)
-    response = await call_next(request)
-    if request.method in ("GET", "HEAD") and response.status_code == 200:
-        if route_path.startswith("/v2/vendor/") or route_path.startswith("/v2/assets/"):
-            response.headers["Cache-Control"] = "public, max-age=86400"
-        elif route_path == "/v2" or route_path.startswith("/v2/"):
-            response.headers["Cache-Control"] = "no-cache"
-        elif (
-            route_path not in {"/health", "/docs", "/redoc", "/openapi.json"}
-            and "cache-control" not in response.headers
-        ):
-            response.headers["Cache-Control"] = "public, max-age=0, must-revalidate"
-    return response
-
-
 # Content-Security-Policy profiles, selected per route path.
 CSP_WEB = (
     "default-src 'self'; "
@@ -148,6 +204,15 @@ CSP_DOCS = (
 )
 CSP_API = "default-src 'none'; frame-ancestors 'none'"
 
+_STATIC_CACHE_CONTROL_PATHS = ("/v2/vendor/", "/v2/assets/")
+_CACHE_CONTROL_EXEMPT = frozenset({"/health", "/docs", "/redoc", "/openapi.json"})
+_SECURITY_HEADERS = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "strict-origin-when-cross-origin"),
+    ("X-Frame-Options", "SAMEORIGIN"),
+    ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+)
+
 
 def _csp_for(route_path: str) -> str:
     if route_path == "/docs" or route_path.startswith("/docs/"):
@@ -159,17 +224,59 @@ def _csp_for(route_path: str) -> str:
     return CSP_API
 
 
-@app.middleware("http")
-async def security_headers_middleware(request: Request, call_next):
-    route_path = resolve_route_path(request)
-    response = await call_next(request)
-    headers = response.headers
-    headers.setdefault("X-Content-Type-Options", "nosniff")
-    headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-    headers.setdefault("X-Frame-Options", "SAMEORIGIN")
-    headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-    headers.setdefault("Content-Security-Policy", _csp_for(route_path))
-    return response
+class HeaderMiddleware:
+    """Pure-ASGI cache-control + security-header middleware.
+
+    The two header layers used to be separate ``@app.middleware("http")``
+    (BaseHTTPMiddleware) functions, each costing a task hop and its own
+    ``resolve_route_path`` call -- including for StaticFiles responses that run
+    through the whole stack. Doing both in one raw ASGI wrapper resolves the
+    route path once and mutates the outgoing ``http.response.start`` message in
+    place, with no extra task.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        # Resolve route_path BEFORE the app runs because Starlette Mount mutates
+        # scope["root_path"] deeper in the stack.
+        request = Request(scope)
+        route_path = resolve_route_path(request)
+        method = scope.get("method", "")
+        is_static = route_path.startswith(_STATIC_CACHE_CONTROL_PATHS)
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(raw=message.setdefault("headers", []))
+                for name, value in _SECURITY_HEADERS:
+                    if name not in headers:
+                        headers[name] = value
+                if "Content-Security-Policy" not in headers:
+                    headers["Content-Security-Policy"] = _csp_for(route_path)
+                if method in ("GET", "HEAD") and message["status"] == 200:
+                    if is_static:
+                        headers["Cache-Control"] = "public, max-age=86400"
+                    elif route_path == "/v2" or route_path.startswith("/v2/"):
+                        headers["Cache-Control"] = "no-cache"
+                    elif route_path not in _CACHE_CONTROL_EXEMPT and "cache-control" not in headers:
+                        headers["Cache-Control"] = "public, max-age=0, must-revalidate"
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+app.add_middleware(HeaderMiddleware)
+
+# GZip must be OUTERMOST (registered last): it then compresses the final bytes
+# after http_cache has stored the identity-encoded body and computed the ETag over
+# it, so cached entries are never double-compressed and conditional GETs still
+# match. 304s carry no body and pass through untouched.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
 # =============================================================================
@@ -200,6 +307,8 @@ REFERENCE_CACHE_TTL = 3600
 _MAX_CACHE_ENTRIES = 512
 _cache_lock = threading.Lock()
 _ttl_cache: Dict[str, tuple[float, Any]] = {}
+# Per-key single-flight locks for _cached (see the docstring there).
+_key_locks: Dict[str, threading.Lock] = {}
 
 
 def _cached(key: str, loader: Callable[[], Any], ttl: int = REFERENCE_CACHE_TTL) -> Any:
@@ -209,24 +318,46 @@ def _cached(key: str, loader: Callable[[], Any], ttl: int = REFERENCE_CACHE_TTL)
         entry = _ttl_cache.get(key)
         if entry is not None and (now - entry[0]) < ttl:
             return entry[1]
-    value = loader()
-    now_store = time.time()
-    with _cache_lock:
-        # Evict expired keys and bound total entries to prevent unbounded growth
-        expired = [k for k, (ts, _) in _ttl_cache.items() if (now_store - ts) >= ttl]
-        for k in expired:
-            del _ttl_cache[k]
-        if key not in _ttl_cache and len(_ttl_cache) >= _MAX_CACHE_ENTRIES:
-            oldest_key = min(_ttl_cache, key=lambda k: _ttl_cache[k][0])
-            del _ttl_cache[oldest_key]
-        _ttl_cache[key] = (now_store, value)
-    return value
+        loader_lock = _key_locks.setdefault(key, threading.Lock())
+    # Single-flight per key: after a restart the reference caches are cold and
+    # several tabs/requests race to run the same expensive loader; only the
+    # first one executes it, the rest block here and hit the cache below.
+    with loader_lock:
+        now = time.time()
+        with _cache_lock:
+            entry = _ttl_cache.get(key)
+            if entry is not None and (now - entry[0]) < ttl:
+                return entry[1]
+        value = loader()
+        now_store = time.time()
+        with _cache_lock:
+            # Evict expired keys and bound total entries to prevent unbounded growth
+            expired = [k for k, (ts, _) in _ttl_cache.items() if (now_store - ts) >= ttl]
+            for k in expired:
+                del _ttl_cache[k]
+            if key not in _ttl_cache and len(_ttl_cache) >= _MAX_CACHE_ENTRIES:
+                oldest_key = min(_ttl_cache, key=lambda k: _ttl_cache[k][0])
+                del _ttl_cache[oldest_key]
+                expired.append(oldest_key)
+            _ttl_cache[key] = (now_store, value)
+            # Keep the per-key single-flight lock dict bounded alongside the cache:
+            # drop locks for keys that are no longer cached. Skipping acquired locks
+            # means we never yank a lock out from under an in-flight loader; a lock
+            # that is currently held is re-examined on a later eviction pass.
+            for k in expired:
+                if k == key:
+                    continue
+                lock = _key_locks.get(k)
+                if lock is not None and not lock.locked():
+                    del _key_locks[k]
+        return value
 
 
 def clear_api_cache() -> None:
     """Clear in-process TTL cache (useful in tests)."""
     with _cache_lock:
         _ttl_cache.clear()
+        _key_locks.clear()
     http_cache.clear()
 
 
@@ -980,6 +1111,9 @@ def get_price_by_district(
     return run_query(query, tuple(params))
 
 
+_SNAPSHOT_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="area-snapshot")
+
+
 @app.get("/area-snapshot")
 def get_area_snapshot(
     municipality_codes: Optional[str] = None,
@@ -1032,22 +1166,32 @@ def get_area_snapshot(
     overall_query, overall_params = build_snapshot_overall_query(
         codes, extra_conditions, extra_params
     )
-    overall = run_query(overall_query, tuple(overall_params))
-
     segment_query, segment_params = build_snapshot_segment_query(
         codes, extra_conditions, extra_params
     )
-    segments = run_query(segment_query, tuple(segment_params))
-
     band_query, band_params = build_snapshot_size_band_query(
         codes, extra_conditions, extra_params
     )
-    size_bands = run_query(band_query, tuple(band_params))
-
     district_query, district_params = build_snapshot_district_query(
         codes, district_limit, extra_conditions, extra_params
     )
-    top_districts = run_query(district_query, tuple(district_params))
+
+    # The four builders each scan the same filtered set; run them concurrently.
+    # execute_query() gives every call its own DuckDB cursor (and timeout timer),
+    # so the shared root connection serializes nothing here.
+    futures = [
+        _SNAPSHOT_EXECUTOR.submit(run_query, query, tuple(query_params))
+        for query, query_params in (
+            (overall_query, overall_params),
+            (segment_query, segment_params),
+            (band_query, band_params),
+            (district_query, district_params),
+        )
+    ]
+    overall = futures[0].result()
+    segments = futures[1].result()
+    size_bands = futures[2].result()
+    top_districts = futures[3].result()
 
     by_municipality = {
         row["municipality_code"]: {**row, "segments": [], "size_bands": []}

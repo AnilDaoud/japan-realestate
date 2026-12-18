@@ -1,4 +1,7 @@
 const RESPONSE_CACHE_MAX = 120;
+// Entries expire after 10 minutes so data cannot go stale behind an ingest
+// without a reload; the byte/entry caps bound memory separately.
+const RESPONSE_CACHE_TTL_MS = 10 * 60 * 1000;
 const _responseCache = new Map();
 const _geoCache = new Map();
 const _channels = new Map();
@@ -49,9 +52,12 @@ export async function fetchJson(
 
   if (cache && _responseCache.has(url)) {
     const cached = _responseCache.get(url);
+    if (Date.now() - cached.storedAt < RESPONSE_CACHE_TTL_MS) {
+      _responseCache.delete(url);
+      _responseCache.set(url, cached);
+      return cached.data;
+    }
     _responseCache.delete(url);
-    _responseCache.set(url, cached);
-    return cached;
   }
 
   let signal;
@@ -80,7 +86,7 @@ export async function fetchJson(
         const oldestKey = _responseCache.keys().next().value;
         _responseCache.delete(oldestKey);
       }
-      _responseCache.set(url, data);
+      _responseCache.set(url, { storedAt: Date.now(), data });
     }
     return data;
   } finally {

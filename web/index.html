@@ -6,6 +6,8 @@
   <title>Japan Real Estate Analytics</title>
   <link rel="icon" href="./favicon.ico" />
   <link rel="stylesheet" href="./css/styles.css" />
+  <!-- Start fetching the module graph while the CSS is still parsing. -->
+  <link rel="modulepreload" href="./js/main.js" />
 </head>
 <body>
   <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
@@ -97,7 +99,7 @@
 
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
 
-  <script src="./vendor/echarts.min.js"></script>
+  <script defer src="./vendor/echarts.min.js"></script>
   <script type="module" src="./js/main.js"></script>
 </body>
 </html>

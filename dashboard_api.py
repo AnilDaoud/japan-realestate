@@ -629,6 +629,26 @@ def create_dashboard_router(
         if mv_check_ok:
             try:
                 mv_rows = None
+                # Fast path for fully default filters: the WHERE clause then holds
+                # only the default quality guards and the year range, so the
+                # latest quarter is simply the max non-null quarter in
+                # mv_quarterly_counts -- no full scan of transactions.
+                if not pref and not munis and not no_muni and not props:
+                    mv_rows = run_query(
+                        """
+                        SELECT transaction_year, transaction_quarter
+                        FROM mv_quarterly_counts
+                        WHERE transaction_quarter IS NOT NULL
+                          AND transaction_year BETWEEN ? AND ?
+                        ORDER BY transaction_year DESC, transaction_quarter DESC
+                        LIMIT 1
+                        """,
+                        (yr_lo, yr_hi),
+                        reraise_schema_errors=True,
+                    )
+                    if not mv_rows:
+                        return None, None
+                    return int(mv_rows[0]["transaction_year"]), int(mv_rows[0]["transaction_quarter"])
                 if "prefecture_code" in excluded and len(props) <= 1:
                     if not props:
                         mv_rows = run_query(
@@ -1469,53 +1489,90 @@ def create_dashboard_router(
             quality_filter=quality_filter,
         )
         conds, params = _build_where_conditions(filters, table_alias="t.")
-        rows = run_query(
-            f"""
-            SELECT t.unit_price, t.transaction_year, t.transaction_quarter
-            FROM transactions t
-            WHERE {" AND ".join(conds)}
-            ORDER BY HASH(t.id)
-            LIMIT ?
-            """,
-            (*params, limit),
-        )
-        if not rows:
-            return {
-                "sample_size": 0,
-                "currency": currency,
-                "use_tsubo": use_tsubo,
-                "median": None,
-                "mean": None,
-                "std": None,
-                "min": None,
-                "max": None,
-                "bins": [],
-            }
 
-        fx_hist: Dict[str, float] = {}
         fx_cur = 1.0
         if currency != "JPY":
             fx_data = _load_fx_rates_data()
-            fx_hist = fx_data.get("historical", {}).get(currency, {})
             fx_cur = float(fx_data.get("current", {}).get(currency, 1.0))
 
         tsubo_mult = TSUBO_TO_M2 if use_tsubo else 1.0
-        values: List[float] = []
-        for r in rows:
-            up = r.get("unit_price")
-            if up is None:
-                continue
-            val = float(up)
-            if currency != "JPY":
-                yr = r.get("transaction_year")
-                qtr = r.get("transaction_quarter")
-                q_int = int(qtr) if qtr is not None else 2
-                rate = fx_hist.get(f"{int(yr)}-Q{q_int}", fx_cur) if yr is not None else fx_cur
-                val *= rate
-            values.append(val * tsubo_mult)
 
-        n = len(values)
-        if n == 0:
+        # Everything is computed in SQL over the (deterministically sampled)
+        # filtered set rather than pulled into Python and re-sorted:
+        # * the FX rate is joined per (currency, year, COALESCE(quarter, 2)) and
+        #   falls back to the currency's latest rate when a quarter is missing --
+        #   exactly what the old Python loop did with fx_hist / fx_cur;
+        # * quantile_cont interpolates the same way as _quantile (pandas linear);
+        # * stddev_samp is NULL for a single row, so COALESCE to 0.0 to preserve
+        #   the previous n>1 -> sqrt(...), else 0.0 behavior;
+        # * bin index is LEAST(bins-1, FLOOR((v-min)/step)) so the maximum value
+        #   lands in the last bin instead of one past it.
+        # Placeholder order follows the SQL text: join currency, WHERE params,
+        # LIMIT, then the FX fallback rate (which appears later, in ``vals``).
+        sql_params: List[Any] = []
+        if currency != "JPY":
+            sql_params.append(currency)
+            sql_params.extend(params)
+            sql_params.append(limit)
+            sql_params.append(fx_cur)
+            rate_expr = "COALESCE(s.fx_rate, ?)"
+            fx_cols = ", fx.rate AS fx_rate"
+            fx_join = (
+                "LEFT JOIN fx_rates fx"
+                " ON fx.currency = ?"
+                " AND fx.year = t.transaction_year"
+                " AND fx.quarter = COALESCE(t.transaction_quarter, 2)"
+            )
+        else:
+            sql_params.extend(params)
+            sql_params.append(limit)
+            rate_expr = "1.0"
+            fx_cols = ""
+            fx_join = ""
+
+        rows = run_query(
+            f"""
+            WITH sample AS (
+                SELECT t.unit_price, t.transaction_year, t.transaction_quarter{fx_cols}
+                FROM transactions t
+                {fx_join}
+                WHERE {" AND ".join(conds)}
+                ORDER BY HASH(t.id)
+                LIMIT ?
+            ),
+            vals AS (
+                SELECT (s.unit_price * {rate_expr} * {tsubo_mult}) AS v
+                FROM sample s
+            ),
+            stats AS (
+                SELECT
+                    COUNT(*) AS n,
+                    quantile_cont(v, 0.5) AS median,
+                    avg(v) AS mean,
+                    COALESCE(stddev_samp(v), 0.0) AS std,
+                    min(v) AS min_v,
+                    max(v) AS max_v
+                FROM vals
+            ),
+            binned AS (
+                SELECT
+                    LEAST({bins - 1}, CAST(FLOOR((v - st.min_v) / ((st.max_v - st.min_v) / {bins})) AS BIGINT)) AS idx,
+                    COUNT(*) AS c
+                FROM vals, stats st
+                WHERE st.max_v > st.min_v
+                GROUP BY idx
+            )
+            SELECT
+                st.n, st.median, st.mean, st.std, st.min_v, st.max_v,
+                b.idx, b.c
+            FROM stats st
+            LEFT JOIN binned b ON TRUE
+            ORDER BY b.idx NULLS FIRST
+            """,
+            tuple(sql_params),
+        )
+
+        if not rows or not rows[0].get("n"):
             return {
                 "sample_size": 0,
                 "currency": currency,
@@ -1528,21 +1585,24 @@ def create_dashboard_router(
                 "bins": [],
             }
 
-        sorted_vals = sorted(values)
-        mean_v = sum(sorted_vals) / n
-        median_v = _quantile(sorted_vals, 0.5)
-        std_v = math.sqrt(sum((v - mean_v) ** 2 for v in sorted_vals) / (n - 1)) if n > 1 else 0.0
-        min_v = sorted_vals[0]
-        max_v = sorted_vals[-1]
+        head = rows[0]
+        n = int(head["n"])
+        min_v = float(head["min_v"])
+        max_v = float(head["max_v"])
+        median_v = float(head["median"]) if head["median"] is not None else 0.0
+        mean_v = float(head["mean"]) if head["mean"] is not None else 0.0
+        std_v = float(head["std"]) if head["std"] is not None else 0.0
 
         if min_v == max_v:
             bin_rows = [{"x0": min_v, "x1": max_v, "count": n}]
         else:
             step = (max_v - min_v) / bins
             counts = [0] * bins
-            for v in sorted_vals:
-                idx = min(bins - 1, int((v - min_v) / step))
-                counts[idx] += 1
+            for r in rows:
+                idx = r.get("idx")
+                if idx is None:
+                    continue
+                counts[max(0, min(bins - 1, int(idx)))] += int(r["c"] or 0)
             bin_rows = [
                 {"x0": min_v + i * step, "x1": min_v + (i + 1) * step, "count": counts[i]}
                 for i in range(bins)

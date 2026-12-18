@@ -42,16 +42,49 @@ STATEMENT_TIMEOUT_MS = int(os.environ.get("DB_STATEMENT_TIMEOUT_MS", "15000"))
 
 _conn_lock = threading.Lock()
 _root_conn = None
+# (st_ino, st_mtime_ns) of the file the current connection was opened against.
+# A monthly ingest swaps the DuckDB file into place while the API is running, so
+# the connection has to notice the new inode and reopen.
+_conn_version: Optional[tuple] = None
+
+
+def _file_version() -> Optional[tuple]:
+    try:
+        st = os.stat(DUCKDB_PATH)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns)
+
+
+def _is_stale(current: Optional[tuple]) -> bool:
+    """True only when we positively observed a different file version.
+
+    ``_file_version()`` returns None on a transient stat failure; treating that
+    as a swap would force a reconnect of a perfectly healthy connection, so an
+    unknown version keeps using the existing handle.
+    """
+    return current is not None and current != _conn_version
 
 
 def get_connection():
-    """Lazily open and return the singleton read-only DuckDB connection."""
-    global _root_conn
+    """Return the singleton read-only DuckDB connection, reopening after a swap."""
+    global _root_conn, _conn_version
     if duckdb is None:
         raise RuntimeError("duckdb package is not installed")
-    if _root_conn is None:
+    current = _file_version()
+    conn = _root_conn
+    if conn is not None and _conn_version is not None and _is_stale(current):
+        conn = None  # stale handle: the file behind it was replaced
+    if conn is None:
         with _conn_lock:
-            if _root_conn is None:
+            current = _file_version()
+            conn = _root_conn
+            if conn is not None and _conn_version is not None and _is_stale(current):
+                # Deliberately not closed: in-flight queries on other cursors may
+                # still hold the old handle. Dropping the reference lets the GC
+                # release it once the last query finishes.
+                conn = None
+            if conn is None:
                 conn = duckdb.connect(DUCKDB_PATH, read_only=True)
                 try:
                     conn.execute(f"SET memory_limit = '{DUCKDB_MEMORY_LIMIT}'")
@@ -60,18 +93,20 @@ def get_connection():
                     conn.close()
                     raise
                 _root_conn = conn
-    return _root_conn
+                _conn_version = current
+    return conn
 
 
 def close_connection() -> None:
     """Close the singleton DuckDB connection if open."""
-    global _root_conn
+    global _root_conn, _conn_version
     with _conn_lock:
         if _root_conn is not None:
             try:
                 _root_conn.close()
             finally:
                 _root_conn = None
+                _conn_version = None
 
 
 def get_data_version() -> str:

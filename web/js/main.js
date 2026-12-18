@@ -3,15 +3,10 @@ import { disposeViewCharts, showToast } from "./components.js";
 import { escapeHtml, formatNumber, formatPct, formatPrice, getUnitLabel } from "./format.js";
 import { createSidebarController } from "./sidebar.js";
 import { clampRange, encodeShareQuery, parseUrlState, syncUrl, TAB_DEFS } from "./url_state.js";
-import { createApiMcpView } from "./views/api_mcp.js";
-import { createAreasView } from "./views/areas.js";
-import { createAuditView } from "./views/audit.js";
-import { createChartsView } from "./views/charts.js";
-import { createCohortsView } from "./views/cohorts.js";
-import { createDistrictView } from "./views/district.js";
-import { createInsightsView } from "./views/insights.js";
-import { createSnapshotView } from "./views/snapshot.js";
-import { createValuationView } from "./views/valuation.js";
+
+// View modules are imported lazily, per tab, on first activation (see
+// VIEW_LOADERS below): each create*View() pulls in a large chunk of chart and
+// table code, and only one tab is visible at a time.
 
 const state = {
   bootstrap: null,
@@ -43,16 +38,36 @@ const state = {
   summaryData: null,
 };
 
-const chartsView = createChartsView();
-const areasView = createAreasView();
-const snapshotView = createSnapshotView();
-const cohortsView = createCohortsView();
-const districtView = createDistrictView();
-const valuationView = createValuationView();
-const insightsView = createInsightsView();
-const apiMcpView = createApiMcpView();
-const auditView = createAuditView();
+// tab id -> dynamic import of its module plus the name of its factory. The
+// render options a view needs are supplied at render time by renderActiveView.
+const VIEW_LOADERS = {
+  charts: ['./views/charts.js', 'createChartsView'],
+  areas: ['./views/areas.js', 'createAreasView'],
+  snapshot: ['./views/snapshot.js', 'createSnapshotView'],
+  cohorts: ['./views/cohorts.js', 'createCohortsView'],
+  micro: ['./views/district.js', 'createDistrictView'],
+  valuation: ['./views/valuation.js', 'createValuationView'],
+  insights: ['./views/insights.js', 'createInsightsView'],
+  data: ['./views/api_mcp.js', 'createApiMcpView'],
+  quality: ['./views/audit.js', 'createAuditView'],
+};
+
+const _viewInstances = new Map();
+// Incremented at the start of every renderActiveView: any render still awaiting
+// a dynamic import or a view render after a tab switch sees a token mismatch and
+// aborts instead of painting its now-stale tab.
+let _renderGeneration = 0;
 let sidebarCtrl = null;
+
+async function getView(tabId) {
+  const cached = _viewInstances.get(tabId);
+  if (cached) return cached;
+  const loader = VIEW_LOADERS[tabId] || VIEW_LOADERS.charts;
+  const mod = await import(loader[0]);
+  const created = mod[loader[1]]();
+  _viewInstances.set(tabId, created);
+  return created;
+}
 
 function isFilterDrivenTab(tabId) {
   return TAB_DEFS.some((t) => t.id === tabId && t.filterDriven);
@@ -350,40 +365,58 @@ async function handleSelectAreaFromMap(sel) {
 async function renderActiveView({ forceFetch = false, summaryPromise = null } = {}) {
   const viewRoot = document.getElementById("view-root");
   if (!viewRoot) return;
-  if (state.activeTab === "charts") {
-    await chartsView.render({ rootEl: viewRoot, state, summaryPromise, forceFetch });
-  } else if (state.activeTab === "areas") {
-    await areasView.render({
-      rootEl: viewRoot,
-      state,
-      onSelectArea: handleSelectAreaFromMap,
-      forceFetch,
-    });
-  } else if (state.activeTab === "snapshot") {
-    await snapshotView.render({ rootEl: viewRoot, state, forceFetch });
-  } else if (state.activeTab === "cohorts") {
-    await cohortsView.render({
-      rootEl: viewRoot,
-      state,
-      onCohortTypeChange: (val) => {
-        state.cohortType = val;
-        syncUrl(state);
-      },
-      forceFetch,
-    });
-  } else if (state.activeTab === "micro") {
-    await districtView.render({ rootEl: viewRoot, state, forceFetch });
-  } else if (state.activeTab === "valuation") {
-    await valuationView.render({ rootEl: viewRoot, state });
-  } else if (state.activeTab === "insights") {
-    await insightsView.render({ rootEl: viewRoot, state, forceFetch });
-  } else if (state.activeTab === "data") {
-    await apiMcpView.render({ rootEl: viewRoot, state, forceFetch });
-  } else if (state.activeTab === "quality") {
-    await auditView.render({ rootEl: viewRoot, state, forceFetch });
-  } else {
-    state.activeTab = "charts";
-    await chartsView.render({ rootEl: viewRoot, state, summaryPromise, forceFetch });
+  // Unknown tab ids fall back to the charts view, matching the tab default.
+  const tabId = VIEW_LOADERS[state.activeTab] ? state.activeTab : "charts";
+  if (tabId !== state.activeTab) state.activeTab = tabId;
+
+  const token = ++_renderGeneration;
+  const isStale = () => token !== _renderGeneration;
+
+  let view;
+  try {
+    view = await getView(tabId);
+  } catch (err) {
+    // A failed dynamic import must not wedge the tab: drop any partially cached
+    // instance so switching back re-attempts the import.
+    if (!isStale()) {
+      _viewInstances.delete(tabId);
+      showToast(`Failed to load the "${tabId}" view: ${err?.message || err}`, "error");
+    }
+    return;
+  }
+  if (isStale()) return;
+
+  try {
+    if (tabId === "areas") {
+      await view.render({
+        rootEl: viewRoot,
+        state,
+        onSelectArea: handleSelectAreaFromMap,
+        forceFetch,
+      });
+    } else if (tabId === "cohorts") {
+      await view.render({
+        rootEl: viewRoot,
+        state,
+        onCohortTypeChange: (val) => {
+          state.cohortType = val;
+          syncUrl(state);
+        },
+        forceFetch,
+      });
+    } else if (tabId === "valuation") {
+      await view.render({ rootEl: viewRoot, state });
+    } else if (tabId === "charts") {
+      await view.render({ rootEl: viewRoot, state, summaryPromise, forceFetch });
+    } else {
+      await view.render({ rootEl: viewRoot, state, forceFetch });
+    }
+    // Abort silently if the tab changed while this view was painting.
+    if (isStale()) return;
+  } catch (err) {
+    if (isStale() || err?.name === "AbortError") return;
+    _viewInstances.delete(tabId);
+    showToast(`Failed to render the "${tabId}" view: ${err?.message || err}`, "error");
   }
 }
 

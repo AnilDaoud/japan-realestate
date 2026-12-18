@@ -2,7 +2,7 @@
 HTTP response cache middleware for the Japan Real Estate Analytics API
 =====================================================================
 
-A single middleware-level cache keyed on the full normalized query string, so
+A single middleware-level cache keyed on the canonicalized query string, so
 every covered endpoint is memoized without touching individual handlers. Keys
 are prefixed with the DuckDB file data version, so an ingest invalidates the
 whole cache immediately.
@@ -18,7 +18,7 @@ import hashlib
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlencode
 
 from fastapi import FastAPI, Request
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -30,7 +30,14 @@ from db import get_data_version
 MAX_ENTRIES = 256
 MAX_TOTAL_BYTES = 64 << 20
 MAX_ENTRY_BYTES = 2 << 20
-TTL = 3600
+# Distinct query variants retained per route path. A client that sprays junk
+# parameters would otherwise pin one stored body per combination and evict the
+# popular entries; the cap keeps the churn local to the abused path.
+MAX_VARIANTS_PER_PATH = 64
+# Data-version keying invalidates entries the moment an ingest swaps the DuckDB
+# file, so the TTL only needs to bound staleness from in-place changes; the
+# entry and byte caps bound memory.
+TTL = 86400
 
 COVERED_EXACT = {
     "/prefectures",
@@ -87,11 +94,25 @@ def _is_covered(route_path: str) -> bool:
 
 
 def _make_key(route_path: str, query: str) -> str:
-    # Key on the RAW query string, not on parsed/sorted pairs: FastAPI resolves
-    # duplicate scalar params by pair order, so ``?limit=1&limit=2`` and
-    # ``?limit=2&limit=1`` are semantically different requests and must not share
-    # an entry. Raw keying cannot collide by construction (a differently encoded
-    # but equivalent query merely misses, which is acceptable).
+    # Canonicalize before keying: parse the query into pairs, drop parameters
+    # with empty values (``?x=`` and a bare ``?x`` are ignored by FastAPI, so
+    # they must not fork the cache), then sort by NAME with a stable sort.
+    #
+    # Duplicate scalar params keep their original relative order on purpose:
+    # FastAPI resolves ``?limit=1&limit=2`` to 2 and ``?limit=2&limit=1`` to 1,
+    # which are different requests, and a stable sort on the name leaves those
+    # two queries with distinct canonical strings. Reordering *distinct* params
+    # is semantically irrelevant and now shares one entry.
+    if query:
+        pairs = [
+            (name, value)
+            for name, value in parse_qsl(query, keep_blank_values=True)
+            if value != ""
+        ]
+        pairs.sort(key=lambda pair: pair[0])
+        query = urlencode(pairs)
+    else:
+        query = ""
     return f"{get_data_version()}|{route_path}|{query}"
 
 
@@ -110,6 +131,12 @@ def _get_fresh(key: str) -> Optional[_Entry]:
         return entry
 
 
+def _path_of(key: str) -> str:
+    # Keys are "<data_version>|<route_path>|<canonical query>"; the version never
+    # contains a "|", so the second field is always the route path.
+    return key.split("|", 2)[1]
+
+
 def _store(key: str, entry: _Entry) -> None:
     global _total_bytes
     if len(entry.body) > MAX_ENTRY_BYTES:
@@ -123,6 +150,21 @@ def _store(key: str, entry: _Entry) -> None:
         while _cache and (len(_cache) > MAX_ENTRIES or _total_bytes > MAX_TOTAL_BYTES):
             _, evicted = _cache.popitem(last=False)
             _total_bytes -= len(evicted.body)
+        # Bound per-path churn: keep at most MAX_VARIANTS_PER_PATH variants of
+        # this path, evicting the least-recently-used ones first (the dict is in
+        # LRU order because _get_fresh moves hits to the end).
+        path = _path_of(key)
+        while True:
+            same_path = [k for k in _cache if _path_of(k) == path]
+            if len(same_path) <= MAX_VARIANTS_PER_PATH:
+                break
+            victim = same_path[0]
+            if victim == key:
+                victim = same_path[1]
+            dropped = _cache.pop(victim, None)
+            if dropped is None:
+                break
+            _total_bytes -= len(dropped.body)
 
 
 def clear() -> None:
