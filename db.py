@@ -215,9 +215,10 @@ def _connect_fresh():
                 _apply_settings(conn)
                 # Prove the reopened handle reads the swapped-in data, not a
                 # half-built or empty file that would serve wrong answers.
-                mv = conn.execute(
+                row = conn.execute(
                     "SELECT total_records FROM mv_db_summary"
-                ).fetchone()[0]
+                ).fetchone()
+                mv = row[0] if row else None
                 if not mv:
                     conn.close()
                     raise RuntimeError(

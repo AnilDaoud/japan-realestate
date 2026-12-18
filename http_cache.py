@@ -94,9 +94,10 @@ def _is_covered(route_path: str) -> bool:
 
 
 def _make_key(route_path: str, query: str) -> str:
-    # Canonicalize before keying: parse the query into pairs, drop parameters
-    # with empty values (``?x=`` and a bare ``?x`` are ignored by FastAPI, so
-    # they must not fork the cache), then sort by NAME with a stable sort.
+    # Canonicalize before keying: parse the query into pairs and sort stably by
+    # NAME. Empty values (``?x=``) must be kept because FastAPI binds ``?x=`` as
+    # ``""`` (not ``None``), so typed/regex-validated params return 422 while a
+    # bare path returns 200.
     #
     # Duplicate scalar params keep their original relative order on purpose:
     # FastAPI resolves ``?limit=1&limit=2`` to 2 and ``?limit=2&limit=1`` to 1,
@@ -104,11 +105,7 @@ def _make_key(route_path: str, query: str) -> str:
     # two queries with distinct canonical strings. Reordering *distinct* params
     # is semantically irrelevant and now shares one entry.
     if query:
-        pairs = [
-            (name, value)
-            for name, value in parse_qsl(query, keep_blank_values=True)
-            if value != ""
-        ]
+        pairs = parse_qsl(query, keep_blank_values=True)
         pairs.sort(key=lambda pair: pair[0])
         query = urlencode(pairs)
     else:

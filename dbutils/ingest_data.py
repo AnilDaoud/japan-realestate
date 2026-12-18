@@ -179,6 +179,7 @@ MIN_REQUEST_INTERVAL = 1.0 / REQUESTS_PER_SECOND
 
 # Count of fetch failures (network/API errors). "Not yet available" is not an error.
 FETCH_ERRORS = 0
+FX_FETCH_ERRORS = 0
 
 # Replace-quarter guard: skip the delete when the fetch looks suspiciously small.
 REPLACE_GUARD_MIN_EXISTING = 20
@@ -579,6 +580,31 @@ def insert_transactions(conn, records: List[Dict[str, Any]], prefecture_code: st
     return int(inserted)
 
 
+def _fetch_transactions_with_retry(
+    client: MLITApiClient,
+    prefecture_code: str,
+    year: int,
+    quarter: Optional[int] = None,
+) -> tuple[Optional[List[Dict[str, Any]]], Optional[Exception]]:
+    """Fetch MLIT transactions with bounded retries for transient network/API errors."""
+    transactions: Optional[List[Dict[str, Any]]] = None
+    last_error: Optional[Exception] = None
+    for attempt in range(REPLACE_FETCH_ATTEMPTS):
+        if attempt:
+            time.sleep(REPLACE_FETCH_RETRY_SLEEP)
+        try:
+            transactions = client.get_transactions(
+                year=year,
+                area=prefecture_code,
+                quarter=quarter,
+                language="en",
+            )
+            return transactions, None
+        except Exception as e:  # noqa: BLE001 - retried, then returned to caller
+            last_error = e
+    return None, last_error
+
+
 def ingest_prefecture_year(
     client: MLITApiClient,
     conn,
@@ -599,30 +625,24 @@ def ingest_prefecture_year(
     if quarters is None:
         print(f"    All quarters...", end=" ", flush=True)
 
-        try:
-            transactions = client.get_transactions(
-                year=year,
-                area=prefecture_code,
-                quarter=None,  # Omit quarter to get all
-                language="en"
-            )
-
-            if transactions is None:
-                print("not yet available")
-            elif transactions:
-                records = [
-                    transform_record(t, prefecture_code, year, None)
-                    for t in transactions
-                ]
-                inserted = insert_transactions(conn, records, prefecture_code)
-                total_inserted += inserted
-                print(f"{len(transactions)} fetched, {inserted} new")
-            else:
-                print("0 records")
-
-        except Exception as e:
+        transactions, last_error = _fetch_transactions_with_retry(
+            client, prefecture_code, year, None
+        )
+        if last_error is not None:
             FETCH_ERRORS += 1
-            print(f"Error: {e}")
+            print(f"Error after {REPLACE_FETCH_ATTEMPTS} attempts: {last_error}")
+        elif transactions is None:
+            print("not yet available")
+        elif transactions:
+            records = [
+                transform_record(t, prefecture_code, year, None)
+                for t in transactions
+            ]
+            inserted = insert_transactions(conn, records, prefecture_code)
+            total_inserted += inserted
+            print(f"{len(transactions)} fetched, {inserted} new")
+        else:
+            print("0 records")
 
         time.sleep(MIN_REQUEST_INTERVAL)
     else:
@@ -630,30 +650,24 @@ def ingest_prefecture_year(
         for quarter in quarters:
             print(f"    Q{quarter}...", end=" ", flush=True)
 
-            try:
-                transactions = client.get_transactions(
-                    year=year,
-                    area=prefecture_code,
-                    quarter=quarter,
-                    language="en"
-                )
-
-                if transactions is None:
-                    print("not yet available")
-                elif transactions:
-                    records = [
-                        transform_record(t, prefecture_code, year, quarter)
-                        for t in transactions
-                    ]
-                    inserted = insert_transactions(conn, records, prefecture_code)
-                    total_inserted += inserted
-                    print(f"{len(transactions)} fetched, {inserted} new")
-                else:
-                    print("0 records")
-
-            except Exception as e:
+            transactions, last_error = _fetch_transactions_with_retry(
+                client, prefecture_code, year, quarter
+            )
+            if last_error is not None:
                 FETCH_ERRORS += 1
-                print(f"Error: {e}")
+                print(f"Error after {REPLACE_FETCH_ATTEMPTS} attempts: {last_error}")
+            elif transactions is None:
+                print("not yet available")
+            elif transactions:
+                records = [
+                    transform_record(t, prefecture_code, year, quarter)
+                    for t in transactions
+                ]
+                inserted = insert_transactions(conn, records, prefecture_code)
+                total_inserted += inserted
+                print(f"{len(transactions)} fetched, {inserted} new")
+            else:
+                print("0 records")
 
             time.sleep(MIN_REQUEST_INTERVAL)
 
@@ -664,10 +678,11 @@ def ingest_full_history(
     client: MLITApiClient,
     conn,
     start_year: int = 2005,
+    end_year: Optional[int] = None,
     prefectures: Optional[List[str]] = None
 ):
-    current_year = datetime.now().year
-    years = range(start_year, current_year + 1)
+    final_year = end_year if end_year is not None else datetime.now().year
+    years = range(start_year, final_year + 1)
 
     if prefectures is None:
         prefectures = sorted(set(PREFECTURE_CODES.values()))
@@ -735,22 +750,9 @@ def replace_prefecture_quarter(
     """
     global FETCH_ERRORS
 
-    transactions = None
-    last_error: Optional[Exception] = None
-    for attempt in range(REPLACE_FETCH_ATTEMPTS):
-        if attempt:
-            time.sleep(REPLACE_FETCH_RETRY_SLEEP)
-        try:
-            transactions = client.get_transactions(
-                year=year,
-                area=prefecture_code,
-                quarter=quarter,
-                language="en",
-            )
-            last_error = None
-            break
-        except Exception as e:  # noqa: BLE001 - retried, then counted as a fetch error
-            last_error = e
+    transactions, last_error = _fetch_transactions_with_retry(
+        client, prefecture_code, year, quarter
+    )
 
     if last_error is not None:
         FETCH_ERRORS += 1
@@ -970,7 +972,7 @@ def fetch_fx_rates_batch(rate_date: date, currencies: List[str], max_retries: in
 
 def refresh_fx_rates(conn, start_year: int = 2005):
     """Refresh FX rates in the database - fetch missing rates and the current quarter."""
-    global FETCH_ERRORS
+    global FX_FETCH_ERRORS
     today = date.today()
     current_year = today.year
     current_quarter = (today.month - 1) // 3 + 1
@@ -1007,7 +1009,7 @@ def refresh_fx_rates(conn, start_year: int = 2005):
 
         for currency in currencies:
             if currency not in fetched:
-                FETCH_ERRORS += 1
+                FX_FETCH_ERRORS += 1
                 print(f"  Warning: No {year} Q{quarter} {currency} rate for {rate_date}")
         for currency, rate in fetched.items():
             rates_to_insert.append((currency, year, quarter, rate, rate_date))
@@ -1296,6 +1298,18 @@ def main():
     parser = argparse.ArgumentParser(description="MLIT Data Ingestion Pipeline")
 
     parser.add_argument("--full", action="store_true", help="Full historical import (2005-present)")
+    parser.add_argument(
+        "--start-year",
+        type=int,
+        default=2005,
+        help="With --full: first year to import (default 2005)",
+    )
+    parser.add_argument(
+        "--end-year",
+        type=int,
+        default=None,
+        help="With --full: last year to import (default current year)",
+    )
     parser.add_argument("--recent-years", type=int, help="Import only the most recent N years (faster monthly cron)")
     parser.add_argument("--incremental", action="store_true", help="Replace-quarter update for the latest N quarters (default N=2)")
     parser.add_argument(
@@ -1324,6 +1338,8 @@ def main():
 
     if args.lookback_quarters < 1:
         parser.error("--lookback-quarters must be >= 1")
+    if args.end_year is not None and args.end_year < args.start_year:
+        parser.error("--end-year must be >= --start-year")
 
     conn = get_db_connection(args.db_path)
 
@@ -1332,10 +1348,10 @@ def main():
         if args.refresh_fx_only:
             print("Refreshing FX rates...")
             refresh_fx_rates(conn)
-            if FETCH_ERRORS:
+            if FX_FETCH_ERRORS:
                 # Warn only: a single missing currency must not block the swap of an
                 # otherwise valid refresh, but it must not be silent either.
-                print(f"WARNING: {FETCH_ERRORS} fetch error(s) during FX refresh")
+                print(f"WARNING: {FX_FETCH_ERRORS} fetch error(s) during FX refresh")
             return
 
         if args.refresh_views:
@@ -1352,7 +1368,16 @@ def main():
 
         if args.full:
             prefectures = [args.prefecture] if args.prefecture else None
-            total = ingest_full_history(client, conn, prefectures=prefectures)
+            total = ingest_full_history(
+                client,
+                conn,
+                start_year=args.start_year,
+                end_year=args.end_year,
+                prefectures=prefectures,
+            )
+            if FETCH_ERRORS:
+                print(f"ERROR: {FETCH_ERRORS} fetch error(s) during ingestion; skipping MV rebuild")
+                sys.exit(3)
             print("\nRefreshing FX rates...")
             refresh_fx_rates(conn)
             refresh_views_and_metadata(conn, total)
@@ -1364,6 +1389,9 @@ def main():
             start_year = datetime.now().year - args.recent_years + 1
             prefectures = [args.prefecture] if args.prefecture else None
             total = ingest_full_history(client, conn, start_year=start_year, prefectures=prefectures)
+            if FETCH_ERRORS:
+                print(f"ERROR: {FETCH_ERRORS} fetch error(s) during ingestion; skipping MV rebuild")
+                sys.exit(3)
             print("\nRefreshing FX rates...")
             refresh_fx_rates(conn)
             refresh_views_and_metadata(conn, total)
@@ -1372,6 +1400,9 @@ def main():
             total, replaced_quarters = ingest_incremental(
                 client, conn, lookback=args.lookback_quarters
             )
+            if FETCH_ERRORS:
+                print(f"ERROR: {FETCH_ERRORS} fetch error(s) during ingestion; skipping MV rebuild")
+                sys.exit(3)
             refresh_views_and_metadata(conn, total, replaced_quarters=replaced_quarters)
 
         elif args.year:
@@ -1383,6 +1414,9 @@ def main():
                 print(f"\nImporting {args.year} for prefecture {pref}")
                 total += ingest_prefecture_year(client, conn, pref, args.year, quarters)
 
+            if FETCH_ERRORS:
+                print(f"ERROR: {FETCH_ERRORS} fetch error(s) during ingestion; skipping MV rebuild")
+                sys.exit(3)
             refresh_views_and_metadata(conn, total)
 
         else:
@@ -1398,9 +1432,8 @@ def main():
             print("  python ingest_data.py --refresh-views             # Refresh MVs only")
             print("  python ingest_data.py --validate B.duckdb --baseline BACKUP.duckdb")
 
-        if FETCH_ERRORS:
-            print(f"ERROR: {FETCH_ERRORS} fetch error(s) during ingestion")
-            sys.exit(3)
+        if FX_FETCH_ERRORS:
+            print(f"WARNING: {FX_FETCH_ERRORS} FX fetch error(s) during ingestion")
 
     finally:
         conn.close()

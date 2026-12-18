@@ -3,7 +3,7 @@ Rate limiting for Japan Real Estate API.
 Public API - no authentication required, IP-based rate limiting only.
 """
 
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 import ipaddress
 import logging
 import os
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
 
-request_counts: Dict[str, Deque[float]] = defaultdict(deque)  # ip -> deque([ts, ...])
+request_counts: "OrderedDict[str, Deque[float]]" = OrderedDict()  # ip -> deque([ts, ...])
 _last_cleanup: float = 0.0
 
 RATE_LIMIT_PER_MINUTE = 100  # 100 requests per minute per IP
@@ -105,12 +105,8 @@ def _sweep_stale_ips(now: float, cutoff: float) -> None:
 
 def _evict_oldest_buckets() -> None:
     """Drop the least-recently-active buckets once the hard cap is exceeded."""
-    overflow = len(request_counts) - MAX_BUCKETS
-    if overflow <= 0:
-        return
-    oldest = sorted(request_counts, key=lambda k: request_counts[k][-1] if request_counts[k] else 0.0)
-    for ip in oldest[:overflow]:
-        request_counts.pop(ip, None)
+    while len(request_counts) > MAX_BUCKETS:
+        request_counts.popitem(last=False)
 
 
 def bucket_key(client_ip: str) -> str:
@@ -140,7 +136,12 @@ def check_rate_limit(client_ip: str) -> Tuple[bool, Dict[str, str]]:
     _sweep_stale_ips(now, cutoff)
 
     key = bucket_key(client_ip)
-    dq = request_counts[key]
+    dq = request_counts.get(key)
+    if dq is None:
+        dq = deque()
+        request_counts[key] = dq
+    else:
+        request_counts.move_to_end(key)
     while dq and dq[0] <= cutoff:
         dq.popleft()
 

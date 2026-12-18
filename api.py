@@ -21,6 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.gzip import GZipMiddleware
 
@@ -75,12 +76,12 @@ _WARMUP_PATHS = (
 
 
 def _warm_reference_caches(port: int, attempts: int = 30, delay: float = 1.0) -> None:
-    """Prefetch the cheap reference endpoints after a restart / DB swap.
+    """Prefetch the cheap reference endpoints after process startup or restart.
 
-    The API is restarted briefly around every ingest, which leaves both the
-    HTTP cache and the in-process TTL cache cold: the first browser then pays
-    for them serially. This runs off the event loop in a daemon thread and
-    retries until uvicorn is actually accepting connections.
+    A cold start leaves both the HTTP cache and the in-process TTL cache empty,
+    so the first browser would otherwise pay for them serially. This runs off
+    the event loop in a daemon thread and retries until uvicorn is actually
+    accepting connections.
     """
     import urllib.error
     import urllib.request
@@ -307,8 +308,8 @@ REFERENCE_CACHE_TTL = 3600
 _MAX_CACHE_ENTRIES = 512
 _cache_lock = threading.Lock()
 _ttl_cache: Dict[str, tuple[float, Any]] = {}
-# Per-key single-flight locks for _cached (see the docstring there).
-_key_locks: Dict[str, threading.Lock] = {}
+# Per-key single-flight locks for _cached: maps key -> [Lock, active_waiters].
+_key_locks: Dict[str, List[Any]] = {}
 
 
 def _cached(key: str, loader: Callable[[], Any], ttl: int = REFERENCE_CACHE_TTL) -> Any:
@@ -318,39 +319,38 @@ def _cached(key: str, loader: Callable[[], Any], ttl: int = REFERENCE_CACHE_TTL)
         entry = _ttl_cache.get(key)
         if entry is not None and (now - entry[0]) < ttl:
             return entry[1]
-        loader_lock = _key_locks.setdefault(key, threading.Lock())
-    # Single-flight per key: after a restart the reference caches are cold and
-    # several tabs/requests race to run the same expensive loader; only the
-    # first one executes it, the rest block here and hit the cache below.
-    with loader_lock:
-        now = time.time()
+        slot = _key_locks.get(key)
+        if slot is None:
+            slot = [threading.Lock(), 0]
+            _key_locks[key] = slot
+        slot[1] += 1
+    # Single-flight per key: after a restart or swap the caches are cold and
+    # several requests race to run the same expensive loader; only the first
+    # one executes it, the rest block here and hit the cache below.
+    try:
+        with slot[0]:
+            now = time.time()
+            with _cache_lock:
+                entry = _ttl_cache.get(key)
+                if entry is not None and (now - entry[0]) < ttl:
+                    return entry[1]
+            value = loader()
+            now_store = time.time()
+            with _cache_lock:
+                # Evict expired keys and bound total entries to prevent unbounded growth
+                expired = [k for k, (ts, _) in _ttl_cache.items() if (now_store - ts) >= ttl]
+                for k in expired:
+                    del _ttl_cache[k]
+                if key not in _ttl_cache and len(_ttl_cache) >= _MAX_CACHE_ENTRIES:
+                    oldest_key = min(_ttl_cache, key=lambda k: _ttl_cache[k][0])
+                    del _ttl_cache[oldest_key]
+                _ttl_cache[key] = (now_store, value)
+            return value
+    finally:
         with _cache_lock:
-            entry = _ttl_cache.get(key)
-            if entry is not None and (now - entry[0]) < ttl:
-                return entry[1]
-        value = loader()
-        now_store = time.time()
-        with _cache_lock:
-            # Evict expired keys and bound total entries to prevent unbounded growth
-            expired = [k for k, (ts, _) in _ttl_cache.items() if (now_store - ts) >= ttl]
-            for k in expired:
-                del _ttl_cache[k]
-            if key not in _ttl_cache and len(_ttl_cache) >= _MAX_CACHE_ENTRIES:
-                oldest_key = min(_ttl_cache, key=lambda k: _ttl_cache[k][0])
-                del _ttl_cache[oldest_key]
-                expired.append(oldest_key)
-            _ttl_cache[key] = (now_store, value)
-            # Keep the per-key single-flight lock dict bounded alongside the cache:
-            # drop locks for keys that are no longer cached. Skipping acquired locks
-            # means we never yank a lock out from under an in-flight loader; a lock
-            # that is currently held is re-examined on a later eviction pass.
-            for k in expired:
-                if k == key:
-                    continue
-                lock = _key_locks.get(k)
-                if lock is not None and not lock.locked():
-                    del _key_locks[k]
-        return value
+            slot[1] -= 1
+            if slot[1] == 0 and _key_locks.get(key) is slot:
+                del _key_locks[key]
 
 
 def clear_api_cache() -> None:
@@ -1465,60 +1465,38 @@ _READ_ONLY_MCP_TOOLS = frozenset(
 )
 
 
+_MCP_TOOL_DISPATCH: Dict[str, tuple[type[BaseModel], Callable[..., Any]]] = {
+    "search_transactions": (_SearchTransactionsArgs, get_transactions),
+    "get_price_trends": (_PriceTrendsArgs, get_price_trends),
+    "get_district_prices": (_DistrictPricesArgs, get_price_by_district),
+    "get_median_price": (_BaseFilterArgs, get_median_price),
+    "get_area_snapshot": (_AreaSnapshotArgs, get_area_snapshot),
+    "estimate_property_value": (_ValuationArgs, get_valuation),
+    "list_prefectures": (_EmptyArgs, get_prefectures),
+    "list_municipalities": (_PrefectureArg, get_municipalities),
+    "list_districts": (_MunicipalitiesArg, get_districts),
+    "list_property_types": (_EmptyArgs, get_property_types),
+    "list_structures": (_EmptyArgs, get_structures),
+    "list_floor_plans": (_EmptyArgs, get_floor_plans),
+    "get_statistics": (_EmptyArgs, get_stats_summary),
+}
+
+
 def _dispatch_mcp_tool(tool_name: str, params: Dict[str, Any]) -> Any:
     """Validate tool parameters via Pydantic and execute the corresponding handler."""
-    if tool_name in _READ_ONLY_MCP_TOOLS:
-        key = f"mcp:{tool_name}:{json.dumps(params, sort_keys=True)}"
-        return _cached(key, lambda: _execute_mcp_tool(tool_name, params))
-    return _execute_mcp_tool(tool_name, params)
-
-
-def _execute_mcp_tool(tool_name: str, params: Dict[str, Any]) -> Any:
-    """Run one MCP tool (cache miss path for _dispatch_mcp_tool)."""
+    spec = _MCP_TOOL_DISPATCH.get(tool_name)
+    if spec is None:
+        raise KeyError(tool_name)
+    model, handler = spec
     try:
-        if tool_name == "search_transactions":
-            args = _SearchTransactionsArgs(**params)
-            return get_transactions(**args.model_dump())
-        if tool_name == "get_price_trends":
-            args = _PriceTrendsArgs(**params)
-            return get_price_trends(**args.model_dump())
-        if tool_name == "get_district_prices":
-            args = _DistrictPricesArgs(**params)
-            return get_price_by_district(**args.model_dump())
-        if tool_name == "get_median_price":
-            args = _BaseFilterArgs(**params)
-            return get_median_price(**args.model_dump())
-        if tool_name == "get_area_snapshot":
-            args = _AreaSnapshotArgs(**params)
-            return get_area_snapshot(**args.model_dump())
-        if tool_name == "estimate_property_value":
-            args = _ValuationArgs(**params)
-            return get_valuation(**args.model_dump())
-        if tool_name == "list_prefectures":
-            _EmptyArgs(**params)
-            return get_prefectures()
-        if tool_name == "list_municipalities":
-            args = _PrefectureArg(**params)
-            return get_municipalities(**args.model_dump())
-        if tool_name == "list_districts":
-            args = _MunicipalitiesArg(**params)
-            return get_districts(**args.model_dump())
-        if tool_name == "list_property_types":
-            _EmptyArgs(**params)
-            return get_property_types()
-        if tool_name == "list_structures":
-            _EmptyArgs(**params)
-            return get_structures()
-        if tool_name == "list_floor_plans":
-            _EmptyArgs(**params)
-            return get_floor_plans()
-        if tool_name == "get_statistics":
-            _EmptyArgs(**params)
-            return get_stats_summary()
+        validated = model(**params).model_dump()
     except ValidationError as exc:
         raise ValueError(f"Invalid parameters: {exc.errors()[0]['msg']}") from exc
 
-    raise KeyError(tool_name)
+    if tool_name in _READ_ONLY_MCP_TOOLS:
+        key = f"mcp:{tool_name}:{json.dumps(validated, sort_keys=True)}"
+        return _cached(key, lambda: handler(**validated))
+    return handler(**validated)
 
 
 def _mcp_request_too_large_response() -> JSONResponse:
@@ -1576,7 +1554,9 @@ async def mcp_jsonrpc_endpoint(request: Request):
                 "error": {"code": -32700, "message": "Parse error: invalid JSON"},
             }
         )
-    response_body = handle_jsonrpc_message(payload, _dispatch_mcp_tool)
+    response_body = await run_in_threadpool(
+        handle_jsonrpc_message, payload, _dispatch_mcp_tool
+    )
     if response_body is None:
         return Response(status_code=202)
     return JSONResponse(content=response_body)
