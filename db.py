@@ -51,12 +51,16 @@ _root_conn = None
 # A monthly ingest swaps the DuckDB file into place while the API is running, so
 # the connection has to notice the new inode and reopen.
 _conn_version: Optional[tuple] = None
-# Reconnect attempts after a swap. DuckDB's Python module keeps its own instance
-# cache keyed by path, and it hands back the still-alive old instance while any
-# cursor (child connection) references it; dropping our reference and collecting
-# garbage is what lets the cache release the old instance.
-_RECONNECT_ATTEMPTS = 5
-_RECONNECT_BACKOFF_S = 0.05
+# Reconnect budget after an atomic DB swap: how long we wait for DuckDB's
+# Python instance cache to release the old inode (i.e. all cursors/connections
+# referencing it to drain). DuckDB's module keeps its own instance cache keyed
+# by path and hands back the still-alive old instance while any cursor (child
+# connection) references it; dropping our reference and collecting garbage lets
+# the cache release it once in-flight queries finish. Override via env for
+# slow/loaded environments.
+_RECONNECT_TIMEOUT_S = float(os.environ.get("JAPAN_DB_RECONNECT_TIMEOUT_S", "30"))
+_RECONNECT_INITIAL_BACKOFF_S = 0.05
+_RECONNECT_BACKOFF_MAX_S = 1.0
 
 
 def _file_version() -> Optional[tuple]:
@@ -78,19 +82,30 @@ def _is_stale(current: Optional[tuple]) -> bool:
 
 
 def _open_fd_state() -> str:
-    """Whether this process holds a DuckDB fd on the live file.
+    """Which DuckDB fd state this process is in relative to the live file.
 
-    Returns ``"live"`` when a descriptor points at the current path,
-    ``"deleted"`` when the only descriptor we hold is the unlinked inode from
-    before the swap, and ``"unknown"`` when /proc cannot be inspected or nothing
-    is open yet. A live fd wins over a deleted one: an in-flight cursor may keep
-    the old inode open while a fresh connection already reads the new file.
+    Four states:
+
+    * ``"clean"`` — a descriptor points at the current path (reopen confirmed).
+    * ``"deleted"`` — the only descriptor we hold is the unlinked inode from
+      before the swap; the cache handed back the stale instance.
+    * ``"unknown"`` — /proc was readable but no descriptor matched the live path
+      or its deleted form (e.g. nothing open yet): not proof of anything.
+    * ``"unsupported"`` — /proc cannot be inspected at all (macOS dev machines,
+      restricted procfs).
+
+    A clean fd wins over a deleted one: an in-flight cursor may keep the old
+    inode open while a fresh connection already reads the new file.
+
+    Callers retry ``"deleted"`` and ``"unknown"`` until the reconnect budget is
+    spent, and accept ``"unsupported"`` as unverified rather than turning a
+    previously working environment into a hard failure.
     """
     real = os.path.realpath(DUCKDB_PATH)
     try:
         fds = os.listdir("/proc/self/fd")
     except OSError:
-        return "unknown"
+        return "unsupported"
     saw_deleted = False
     for fd in fds:
         try:
@@ -98,7 +113,7 @@ def _open_fd_state() -> str:
         except OSError:
             continue
         if target == real:
-            return "live"
+            return "clean"
         if target == f"{real} (deleted)":
             saw_deleted = True
     return "deleted" if saw_deleted else "unknown"
@@ -128,46 +143,135 @@ def _apply_settings(conn) -> None:
     conn.execute(f"SET threads = {DUCKDB_THREADS}")
 
 
-def _connect_fresh(current: Optional[tuple]):
-    """Open the swapped-in file, defeating DuckDB's Python instance cache.
+# Message signatures of genuinely transient open failures: the old instance still
+# holds the file's lock while in-flight cursors drain, or the process-local
+# instance cache refuses a second configuration. Anything else (missing
+# tables/views, catalog or schema errors, bad settings) is a hard failure and
+# must surface immediately instead of burning the reconnect budget.
+_RETRYABLE_ERROR_SIGNATURES = (
+    "could not set lock",
+    "conflicting lock is held",
+    "database is locked",
+    "database is already open",
+    "can't open a connection to same database file",
+    "resource temporarily unavailable",
+)
+
+
+def _retryable_error_types() -> tuple:
+    if duckdb is None:
+        return (OSError,)
+    names = ("IOException", "OperationalError", "ConnectionException")
+    types = tuple(
+        getattr(duckdb, name) for name in names if hasattr(duckdb, name)
+    )
+    return types + (OSError,) if types else (OSError,)
+
+
+def _is_retryable_connect_error(exc: BaseException) -> bool:
+    """True only for lock/file-contention errors a retry can outlive."""
+    message = str(exc).lower()
+    if not any(sig in message for sig in _RETRYABLE_ERROR_SIGNATURES):
+        return False
+    return isinstance(exc, _retryable_error_types())
+
+
+def _connect_fresh():
+    """Drop our connection refs, force GC, then open against the swapped file.
 
     Caller must hold ``_conn_lock``. Each attempt drops our reference and runs a
     collection first: only when nothing references the old instance does the
     cache release it, and only then does ``duckdb.connect()`` actually open the
-    new inode. The fd check tells us which case we got; when the cache still
-    hands back the stale instance we retry briefly, because an in-flight cursor
-    may still be finishing on the old handle.
+    new inode. The fd probe decides the outcome: ``"clean"`` confirms the reopen,
+    ``"unsupported"`` (no /proc) is accepted unverified on the inode check, and
+    ``"deleted"``/``"unknown"`` are retried until ``_RECONNECT_TIMEOUT_S`` is
+    spent so in-flight cursors on the old handle have the whole budget to drain.
+    Only lock/instance-cache contention is retried; any other error (missing
+    view, catalog/schema error, bad setting) is raised immediately unchanged.
     """
-    delay = _RECONNECT_BACKOFF_S
-    for attempt in range(1, _RECONNECT_ATTEMPTS + 1):
+    started = time.monotonic()
+    deadline = started + _RECONNECT_TIMEOUT_S
+    delay = _RECONNECT_INITIAL_BACKOFF_S
+    attempt = 0
+    last_state = "unknown"
+    unsupported_logged = False
+    while True:
+        attempt += 1
         _drop_root_conn_reference()
-        conn = duckdb.connect(DUCKDB_PATH, read_only=True)
-        state = _open_fd_state()
-        if state != "deleted":
-            try:
+        opened_version = _file_version()
+        conn = None
+        try:
+            conn = duckdb.connect(DUCKDB_PATH, read_only=True)
+            state = _open_fd_state()
+            last_state = state
+            if state in ("clean", "unsupported"):
+                # "clean": a live fd proves the new inode. "unsupported": /proc
+                # is unavailable, so the inode check is all we have.
+                if state == "unsupported" and not unsupported_logged:
+                    logger.warning(
+                        "cannot verify DuckDB fd state (/proc unavailable); proceeding on inode check only"
+                    )
+                    unsupported_logged = True
                 _apply_settings(conn)
-            except Exception:
-                conn.close()
+                # Prove the reopened handle reads the swapped-in data, not a
+                # half-built or empty file that would serve wrong answers.
+                mv = conn.execute(
+                    "SELECT total_records FROM mv_db_summary"
+                ).fetchone()[0]
+                if not mv:
+                    conn.close()
+                    raise RuntimeError(
+                        "fresh connection sees empty mv_db_summary "
+                        f"(fd state={state})"
+                    )
+                if attempt > 1:
+                    logger.info(
+                        "Reopened DuckDB on the swapped-in file after %d attempt(s) (%.2fs, fd state=%s)",
+                        attempt,
+                        time.monotonic() - started,
+                        state,
+                    )
+                return conn, opened_version
+            # "deleted"/"unknown": either the cache returned the still-alive old
+            # instance or the probe saw no matching fd. Do not close it:
+            # in-flight cursors are using it.
+            del conn
+            conn = None
+        except Exception as exc:
+            # Only lock/instance-cache contention is worth retrying; a missing
+            # view, catalog error, or bad setting is a hard failure and must
+            # surface with its original message instead of a budget timeout.
+            if isinstance(exc, RuntimeError) or not _is_retryable_connect_error(exc):
+                try:
+                    if conn is not None:
+                        conn.close()
+                except Exception:
+                    pass
                 raise
-            if attempt > 1:
-                logger.info("Reopened DuckDB on the swapped-in file after %d attempt(s)", attempt)
-            return conn
-        # The cache returned the still-alive old instance (fd stays on the
-        # unlinked inode). Do not close it: in-flight cursors are using it.
-        logger.warning(
-            "DuckDB instance cache still returns the replaced file (attempt %d/%d); retrying",
-            attempt,
-            _RECONNECT_ATTEMPTS,
-        )
-        del conn
+            # Transient open failure after the swap: retry inside the budget
+            # instead of failing the request.
+            try:
+                if conn is not None:
+                    conn.close()
+            except Exception:
+                pass
+            last_state = _open_fd_state()
         gc.collect()
-        if attempt < _RECONNECT_ATTEMPTS:
-            time.sleep(delay)
-            delay = min(delay * 2, 0.5)
-    raise RuntimeError(
-        "DuckDB reopened on the unlinked pre-swap file after "
-        f"{_RECONNECT_ATTEMPTS} attempts; refusing to serve stale data"
-    )
+        if attempt == 1:
+            logger.warning(
+                "DuckDB fd state not confirmed after swap (state=%s); waiting up to %.1fs for in-flight queries to drain",
+                last_state,
+                _RECONNECT_TIMEOUT_S,
+            )
+        now = time.monotonic()
+        if now >= deadline:
+            raise RuntimeError(
+                "could not verify a fresh DB connection after swap within "
+                f"{_RECONNECT_TIMEOUT_S:.0f}s (last fd state: {last_state}); "
+                "refusing to serve stale data"
+            )
+        time.sleep(min(delay, max(0.0, deadline - now)))
+        delay = min(delay * 2, _RECONNECT_BACKOFF_MAX_S)
 
 
 def get_connection():
@@ -186,9 +290,9 @@ def get_connection():
             if conn is not None and _conn_version is not None and _is_stale(current):
                 conn = None
             if conn is None:
-                conn = _connect_fresh(current)
+                conn, opened_version = _connect_fresh()
                 _root_conn = conn
-                _conn_version = current
+                _conn_version = opened_version
     return conn
 
 

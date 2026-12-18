@@ -439,7 +439,7 @@ All data lives in `./data/mlit.duckdb` (bind-mounted into `/app/data/mlit.duckdb
 
 Because every wrapper run builds a side file, `--refresh-views` and `--refresh-fx-only` also go through build/validate/swap. A failed run never swaps: live data stays as it was, and the run is retried next month. Incremental runs replace the last two quarters per prefecture (delete-then-insert), so MLIT revisions are applied rather than duplicated.
 
-Exit codes: `0` ok · `1` lock held · `2` preflight/backup/build failure (includes an ingest exit 3) · `3` validation failed · `4` swap health gate failed (rolled back) · `5` rollback failed.
+Exit codes: `0` ok · `1` lock held · `2` preflight/backup/build failure (includes an ingest exit 3) · `3` validation failed · `4` swap health gate failed (rolled back) · `5` rollback failed · `6` swap gate could not determine the expected `total_records` (nothing was swapped).
 
 ### Getting an MLIT API Key
 

@@ -18,6 +18,7 @@
 # Exit codes:
 #   0 ok | 1 lock held | 2 preflight/backup/build failure (incl. ingest exit 3)
 #   3 validation failed | 4 swap health gate failed (rolled back) | 5 rollback failed
+#   6 swap gate could not determine expected total_records (no swap performed)
 #
 # Env overrides:
 #   INGEST_HEALTH_URL           health endpoint (default http://127.0.0.1:8000/health)
@@ -39,7 +40,8 @@ BUILD_FILE="$DATA_DIR/mlit.build.duckdb"
 RESTORE_FILE="$DATA_DIR/mlit.restore.duckdb"
 STATUS_LOG="$PROJECT_DIR/logs/ingest-status.log"
 INGEST_CONTAINER="japan-realestate-ingest"
-API_HEALTH_URL="${INGEST_HEALTH_URL:-http://127.0.0.1:8000/health}"
+DEFAULT_HEALTH_URL="http://127.0.0.1:8000/health"
+API_HEALTH_URL="${INGEST_HEALTH_URL:-$DEFAULT_HEALTH_URL}"
 API_STATS_URL="http://127.0.0.1:8000/stats/summary"
 HEALTH_TRIES="${INGEST_HEALTH_TRIES:-30}"
 INGEST_MEMORY_LIMIT="${DUCKDB_INGEST_MEMORY_LIMIT:-768MB}"
@@ -214,6 +216,7 @@ build() {
   CHILD_PID=$!
   wait "$CHILD_PID" || rc=$?
   CHILD_PID=""
+  CONTAINER_STARTED=0
   if [ "$rc" -ne 0 ]; then
     die 2 "Ingest exited rc=$rc; build discarded, no swap"
   fi
@@ -250,33 +253,49 @@ validate() {
 
 # ----------------------------------------------------------- phase: health gate
 # Read the build's authoritative record count so the gate can prove the API is
-# serving the swapped file rather than a still-referenced old instance.
+# serving the swapped file rather than a still-referenced old instance. Prints a
+# positive integer, or fails after three tries; it never returns an empty count.
 build_total() {
-  local out rc=0
-  out=$(docker compose run --rm --no-deps -T api python -c \
-    "import duckdb; print(duckdb.connect('/app/data/mlit.build.duckdb', read_only=True).execute('select total_records from mv_db_summary').fetchone()[0])" \
-    2>/dev/null) || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    log WARNING "Could not read total_records from build (rc=$rc); gate stays count-blind"
-    return 0
-  fi
-  printf '%s\n' "$out" | tail -n1 | tr -d '[:space:]'
+  local attempts=3 out="" val i
+  for ((i=1; i<=attempts; i++)); do
+    out=$(docker compose run --rm --no-deps -T api python -c \
+      "import duckdb; print(duckdb.connect('/app/data/mlit.build.duckdb', read_only=True).execute('select total_records from mv_db_summary').fetchone()[0])" \
+      2>/dev/null) || true
+    val=$(printf '%s\n' "$out" | tail -n1 | tr -d '[:space:]')
+    if [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -gt 0 ]; then
+      printf '%s\n' "$val"
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
 }
 
+# Verifies total_records matches EXPECTED_TOTAL: an empty expected value or a
+# mismatching count never passes. "*" (rollback only) accepts any positive count.
 wait_healthy() {
   local tries="$1"
   local url="${2:-$API_HEALTH_URL}"
   local expected="${3-$EXPECTED_TOTAL}"
-  local i=0 body=""
+  local i=0 body="" actual
+  if [ -z "$expected" ]; then
+    log ERROR "wait_healthy called without an expected total_records; refusing to pass"
+    return 1
+  fi
   while [ "$i" -lt "$tries" ]; do
     body=""
     if curl -fsS -m 4 -o /dev/null "$url" 2>/dev/null && \
        body=$(curl -fsS -m 10 "$API_STATS_URL" 2>/dev/null); then
-      if [ -z "$expected" ] || \
-         printf '%s' "$body" | grep -Eq "\"total_records\"[[:space:]]*:[[:space:]]*$expected(,|})"; then
-        return 0
+      if [[ "$body" =~ \"total_records\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
+        actual="${BASH_REMATCH[1]}"
+        if [ "$actual" = "$expected" ] || { [ "$expected" = "*" ] && [ "$actual" -gt 0 ]; }; then
+          log INFO "Healthy: /stats/summary up, total_records=$actual matches expected (attempt $i)"
+          return 0
+        fi
+        log WARNING "Attempt $i: total_records=$actual != expected $expected (retrying)"
+      else
+        log WARNING "Attempt $i: could not parse total_records from summary response (retrying)"
       fi
-      log WARNING "Stats summary not yet reporting total_records=$expected"
     fi
     i=$((i + 1))
     sleep 2
@@ -285,7 +304,7 @@ wait_healthy() {
 }
 
 wait_healthy_local() {
-  wait_healthy "$1" "http://127.0.0.1:8000/health"
+  wait_healthy "$1" "$DEFAULT_HEALTH_URL"
 }
 
 rollback() {
@@ -296,15 +315,21 @@ rollback() {
   mv -f "$RESTORE_FILE.tmp" "$RESTORE_FILE" || return 1
   rm -rf "$DB_FILE.wal" "$DB_FILE.tmp"
   mv -f "$RESTORE_FILE" "$DB_FILE" || return 1
-  # The restored file's count is the backup's, not the swapped build's, so the
-  # count assertion must not apply to this gate.
-  EXPECTED_TOTAL=""
+  # The restored file's count is the backup's, not the swapped build's, so only
+  # require a positive parseable count ("*") rather than the build's total.
+  EXPECTED_TOTAL="*"
   # Gate on the still-running API; only a failure there justifies a restart.
-  # The second gate accepts a healthy API on the real local endpoint as well: if
-  # INGEST_HEALTH_URL itself is misconfigured, the injected gate proves nothing
-  # about the restored file, while the container's own healthcheck does.
+  # If INGEST_HEALTH_URL was overridden and fails, probe the real local endpoint
+  # before restarting so a misconfigured URL does not trigger a pointless restart.
   if wait_healthy "$HEALTH_TRIES"; then
     return 0
+  fi
+  if [ "$API_HEALTH_URL" != "$DEFAULT_HEALTH_URL" ]; then
+    log WARNING "Health gate URL failed after rollback; probing default local endpoint"
+    if wait_healthy_local 3; then
+      log WARNING "Restored API is healthy on the default endpoint; treating rollback as successful"
+      return 0
+    fi
   fi
   log ERROR "Health gate failed after rollback; restarting japan-realestate-api once"
   API_STOPPED=1
@@ -316,10 +341,12 @@ rollback() {
   if wait_healthy "$HEALTH_TRIES"; then
     return 0
   fi
-  log WARNING "Health gate URL still failing; probing default local endpoint"
-  if wait_healthy_local "$HEALTH_TRIES"; then
-    log WARNING "Restored API is healthy on the default endpoint; treating rollback as successful"
-    return 0
+  if [ "$API_HEALTH_URL" != "$DEFAULT_HEALTH_URL" ]; then
+    log WARNING "Health gate URL still failing; probing default local endpoint"
+    if wait_healthy_local "$HEALTH_TRIES"; then
+      log WARNING "Restored API is healthy on the default endpoint; treating rollback as successful"
+      return 0
+    fi
   fi
   return 1
 }
@@ -330,12 +357,13 @@ swap() {
   if [ -e "$BUILD_FILE.wal" ]; then
     die 2 "Refusing to swap: $BUILD_FILE.wal exists (unclean ingest exit)"
   fi
-  # Learn the build's record count before it replaces the live file; the gate
+  # Learn the build's record count before it replaces the live file: the gate
   # asserts it afterwards so an API still serving an old instance cannot pass.
-  EXPECTED_TOTAL="$(build_total)"
-  if [ -n "$EXPECTED_TOTAL" ]; then
-    log INFO "Expected total_records after swap: $EXPECTED_TOTAL"
-  fi
+  # A gate with no expected count must never pass, so an unreadable count
+  # aborts before any swap.
+  EXPECTED_TOTAL=$(build_total) \
+    || die 6 "Could not determine expected total_records from $BUILD_FILE; refusing to swap with an unverified health gate."
+  log INFO "Expected total_records after swap: $EXPECTED_TOTAL"
   rm -rf "$DB_FILE.wal" "$DB_FILE.tmp" "$BUILD_FILE.tmp"
   # No API stop: readers keep the unlinked old inode until their in-flight
   # queries finish, and db.py reopens on the new (st_ino, mtime_ns) after
